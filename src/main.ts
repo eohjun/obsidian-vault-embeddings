@@ -42,7 +42,10 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private failedAutoEmbedFiles = new Set<string>();
   private autoPaused = false;
   private autoTarget = '';
-  private savingSettings = false;
+  private settingsWrites = Promise.resolve();
+  private settingsRevision = 0;
+  private activeStorage: string | null = null;
+  private deferredDeletes = new Set<string>();
   private processAutoEmbedDebounced: (() => void) | null = null;
   private batch: AbortController | null = null;
   private writes: Promise<void> = Promise.resolve();
@@ -144,11 +147,13 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     this.pendingAutoEmbedFiles.clear();
     this.failedAutoEmbedFiles.clear();
     this.unloaded = true;
+    this.deferredDeletes.clear();
     this.batch?.abort();
     this.embeddingService = null;
     this.embeddingRepository = null;
     this.embeddingProvider = null;
     this.noteRepository = null;
+    await this.settingsWrites;
     await this.writes;
   }
 
@@ -157,18 +162,29 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
+    const revision = ++this.settingsRevision;
+    const snapshot = { ...this.settings, excludedFolders: [...this.settings.excludedFolders] };
     this.batch?.abort();
     this.processAutoEmbedDebounced = null;
     this.embeddingService = null;
     this.embeddingProvider = null;
-    this.savingSettings = true;
-    try {
-      await this.saveData(this.settings);
-      await this.writes;
-      if (!this.unloaded) await this.initializeServices();
-    } finally {
-      this.savingSettings = false;
+    if (!getActiveApiKey(snapshot)?.trim()) {
+      this.activeStorage = null;
+      if (this.pendingAutoEmbedFiles.size) this.pauseAutoEmbed();
     }
+    if (this.deferredDeletes.size && this.activeStorage !== snapshot.storagePath) {
+      this.deferredDeletes.clear();
+      new Notice('Storage changed. Old vectors were retained. Verify stored vectors.');
+    }
+
+    // Persist snapshots in order. Only the newest save may publish services.
+    const saved = this.settingsWrites.then(async () => {
+      await this.saveData(snapshot);
+      await this.writes;
+      if (!this.unloaded && revision === this.settingsRevision) await this.initializeServices(revision);
+    });
+    this.settingsWrites = saved.catch(() => {});
+    await saved;
   }
 
   /** 초기화 에러 메시지 (디버깅용) */
@@ -184,11 +200,11 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   /**
    * 서비스 초기화
    */
-  private async initializeServices(): Promise<void> {
+  private async initializeServices(revision = this.settingsRevision): Promise<void> {
     this.initError = null;
     
     // API 키가 없으면 서비스 초기화하지 않음
-    if (!getActiveApiKey(this.settings)) {
+    if (!getActiveApiKey(this.settings)?.trim()) {
       console.log('Vault Embeddings: API key not configured');
       this.initError = 'API key not configured';
       new Notice('Vault Embeddings: API key not configured. Set it in Settings → Vault Embeddings.');
@@ -198,18 +214,19 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     try {
       // Step 1: Embedding Provider
       console.log('Vault Embeddings: Initializing provider...');
-      this.embeddingProvider = createEmbeddingProvider(this.settings);
+      const provider = createEmbeddingProvider(this.settings);
       console.log('Vault Embeddings: Provider initialized');
 
       // Step 2: Embedding Repository
       console.log('Vault Embeddings: Creating repository...');
-      this.embeddingRepository = new VaultEmbeddingRepository(this.app, {
+      const repository = new VaultEmbeddingRepository(this.app, {
         storagePath: this.settings.storagePath,
       });
       
       console.log('Vault Embeddings: Initializing storage...');
       try {
-        await this.embeddingRepository.initialize();
+        await repository.initialize();
+        if (this.unloaded || revision !== this.settingsRevision) return;
         console.log('Vault Embeddings: Storage initialized');
       } catch (storageError) {
         const msg = storageError instanceof Error ? storageError.message : 'Unknown storage error';
@@ -219,15 +236,27 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         return;
       }
 
-      // Step 3: Note Repository
-      this.noteRepository = new ObsidianNoteRepository(this.app);
-
-      // Step 4: Embedding Service
-      this.embeddingService = new EmbeddingService(
-        this.embeddingProvider,
-        this.embeddingRepository,
-        this.noteRepository
-      );
+      const notes = new ObsidianNoteRepository(this.app);
+      const service = new EmbeddingService(provider, repository, notes);
+      for (const path of this.deferredDeletes) {
+        try {
+          // Sync or recreation can make a deferred delete obsolete.
+          const exists = await this.app.vault.adapter.exists(path);
+          if (this.unloaded || revision !== this.settingsRevision) return;
+          if (!exists && !this.app.vault.getAbstractFileByPath(path)) {
+            await service.deleteEmbedding(notes.generateNoteId(path), path);
+          }
+        } catch {
+          new Notice('Could not remove an old vector. Verify stored vectors.');
+        }
+        this.deferredDeletes.delete(path);
+        if (this.unloaded || revision !== this.settingsRevision) return;
+      }
+      this.embeddingProvider = provider;
+      this.embeddingRepository = repository;
+      this.noteRepository = notes;
+      this.embeddingService = service;
+      this.activeStorage = this.settings.storagePath;
 
       // Auto-embed debounce 설정
       this.setupAutoEmbed();
@@ -266,7 +295,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
 
   private queueAutoEmbed(file: TFile): void {
     if (this.unloaded || !this.settings.autoEmbed || file.extension !== 'md') return;
-    if (!this.processAutoEmbedDebounced && !this.savingSettings) return;
+    // Buffer through a reconnect, never through unconfigured use or first setup.
+    if (this.activeStorage === null || !getActiveApiKey(this.settings)?.trim()) return;
     this.failedAutoEmbedFiles.delete(file.path);
     this.pendingAutoEmbedFiles.add(file.path);
     if (!this.autoPaused) this.processAutoEmbedDebounced?.();
@@ -307,10 +337,15 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     try {
       if (signal?.aborted) throw new Error('Embedding cancelled');
       const paths = mode === 'verify' ? [] : this.noteRepository.listPaths(this.settings.excludedFolders, queuedPaths);
-      const report = (verified: number, unreadable: number, incompatible: number) => {
-        const counts = `${verified} verified, ${unreadable} unreadable, ${incompatible} incompatible`;
-        if (unreadable || incompatible) {
-          new Notice(`Index verification incomplete. ${counts}. Check backups and exclusions before retrying. See Verify stored vectors.`, 12000);
+      const report = (verified: number, unreadable: number, incompatible: number, outOfSync: number) => {
+        const counts = `${verified} verified, ${unreadable} unreadable, ${incompatible} incompatible, ${outOfSync} out of sync`;
+        if (unreadable || incompatible || outOfSync) {
+          const advice = [
+            unreadable && 'Check missing or unreadable files against backups.',
+            incompatible && 'Check model settings and exclusions.',
+            outOfSync && 'Index hashes differ. Processing the note again reuses a matching saved vector.',
+          ].filter(Boolean).join(' ');
+          new Notice(`Index verification incomplete. ${counts}. ${advice}`, 12000);
         } else if (mode === 'verify') {
           new Notice(`Stored vectors: ${counts}`);
         }
@@ -366,16 +401,22 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private async removeOldPath(path: string): Promise<void> {
     this.pendingAutoEmbedFiles.delete(path);
     this.failedAutoEmbedFiles.delete(path);
-    if (!this.embeddingService || !this.noteRepository) {
-      if (this.savingSettings) new Notice('Storage is changing. The old vector was retained. Verify stored vectors.');
-      return;
+    if (this.embeddingService && this.noteRepository) {
+      try {
+        const id = this.noteRepository.generateNoteId(path);
+        await this.write(service => service.deleteEmbedding(id, path));
+        return;
+      } catch {
+        // A settings save may have invalidated the writer before it started.
+        if (this.embeddingService) {
+          new Notice('Could not remove an old vector. Verify stored vectors.');
+          return;
+        }
+      }
     }
-    try {
-      const id = this.noteRepository.generateNoteId(path);
-      await this.write(service => service.deleteEmbedding(id, path));
-    } catch {
-      new Notice('Could not remove an old vector. Verify stored vectors.');
-    }
+    if (this.unloaded || this.activeStorage === null || !getActiveApiKey(this.settings)?.trim()) return;
+    if (this.activeStorage === this.settings.storagePath) this.deferredDeletes.add(path);
+    else new Notice('Storage is changing. The old vector was retained. Verify stored vectors.');
   }
 
   // ==================== Public API ====================

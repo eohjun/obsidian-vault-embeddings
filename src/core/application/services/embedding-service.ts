@@ -89,8 +89,8 @@ export class EmbeddingService {
     staleOnly: boolean,
     signal: AbortSignal,
     onProgress?: ProgressCallback,
-    onVerified?: (verified: number, unreadable: number, incompatible: number) => void,
-    onFailure?: (path: string) => void
+    onVerified?: (verified: number, unreadable: number, incompatible: number, outOfSync: number) => void,
+    onAutoFailure?: (path: string) => void
   ): Promise<{ success: number; skipped: number; failed: number }> {
     const index = await this.embeddingRepository.reloadIndex();
     const progress: BatchEmbedProgress = {
@@ -133,11 +133,12 @@ export class EmbeddingService {
           if (error instanceof EmbeddingRequestError) {
             if (error.kind === 'service') throw error;
             consecutiveUnknown = error.kind === 'unknown' ? consecutiveUnknown + 1 : 0;
-            if (consecutiveUnknown >= 2) throw error;
+            // Automatic batches often contain only one edit, so no streak survives.
+            if (consecutiveUnknown >= (onAutoFailure ? 1 : 2)) throw error;
             if (error.status) inputErrors.add(error.status);
           }
           progress.failed++;
-          onFailure?.(path);
+          onAutoFailure?.(path);
         }
         if (pending >= 128) {
           await this.embeddingRepository.flushIndex();
@@ -152,7 +153,7 @@ export class EmbeddingService {
           await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
         }
         await this.embeddingRepository.flushIndex();
-        onVerified(confirmed.size, counts.unreadable, counts.incompatible);
+        onVerified(confirmed.size, counts.unreadable, counts.incompatible, counts.outOfSync);
       }
     } finally {
       if (progress.failed) {
@@ -176,6 +177,7 @@ export class EmbeddingService {
   private async verifyRemaining(index: EmbeddingIndex, confirmed: Set<string>, signal: AbortSignal) {
     let unreadable = 0;
     let incompatible = 0;
+    let outOfSync = 0;
     let lastYield = performance.now();
     for (const id of Object.keys(index.notes)) {
       if (confirmed.has(id)) continue;
@@ -187,13 +189,15 @@ export class EmbeddingService {
       try {
         const vector = await this.embeddingRepository.findById(id, true);
         const entry = index.notes[id];
-        if (!vector || vector.notePath !== entry.path || vector.contentHash !== entry.contentHash ||
+        if (!vector || vector.notePath !== entry.path ||
             this.noteRepository.generateNoteId(entry.path) !== id) {
           unreadable++;
         } else if (vector.model !== this.embeddingProvider.getModel() ||
             vector.provider !== this.embeddingProvider.getProvider() ||
             vector.dimensions !== this.embeddingProvider.getDimensions()) {
           incompatible++;
+        } else if (vector.contentHash !== entry.contentHash) {
+          outOfSync++;
         } else {
           confirmed.add(id);
         }
@@ -201,7 +205,7 @@ export class EmbeddingService {
         unreadable++;
       }
     }
-    return {unreadable, incompatible};
+    return {unreadable, incompatible, outOfSync};
   }
 
   /**

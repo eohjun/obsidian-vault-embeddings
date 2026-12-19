@@ -82,8 +82,9 @@ embed only part of a long note or reject it. A successful response does not
 guarantee full coverage. The plugin never splits the input into extra requests.
 Explicit length refusals and HTTP 413 count as failures and leave previous
 vectors intact. Network, authentication, rate-limit and server errors stop
-the batch after saving progress. Two consecutive unclassified HTTP 400 or 422
-responses also stop it. There are no automatic request retries.
+the batch after saving progress. Unclassified HTTP 400 or 422 responses pause
+automatic embedding on the first occurrence and stop a manual batch after two
+consecutive failures. There are no automatic request retries.
 
 ### Recovering incomplete work
 
@@ -92,6 +93,10 @@ responses also stop it. There are no automatic request retries.
   source notes are gone. It reads stored vectors only. It corrects the model and
   dimension labels only when every indexed vector matches. It cannot determine
   whether Google used a whole note.
+- **Out of sync** means a readable, compatible vector has a different content
+  hash from its index entry. A checkpoint may have been interrupted. Processing
+  the note again reuses the vector if its hash matches the note and updates
+  the index. A changed note may require a new request.
 - For unreadable, missing or incompatible entries, back up the storage folder.
   Restore matching vector files and index entries from a known good backup,
   then verify again. Excluded and orphaned notes are never sent for verification.

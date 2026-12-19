@@ -85,6 +85,24 @@ vectors intact. Network, authentication, rate-limit and server errors stop
 the batch after saving progress. Two consecutive unclassified HTTP 400 or 422
 responses also stop it. There are no automatic request retries.
 
+### Recovering incomplete work
+
+- Use **Verify stored vectors (no API requests)** to check indexed files against
+  the selected model and dimensions, including excluded notes and entries whose
+  source notes are gone. It reads stored vectors only. It corrects the model and
+  dimension labels only when every indexed vector matches. It cannot determine
+  whether Google used a whole note.
+- For unreadable, missing or incompatible entries, back up the storage folder.
+  Restore matching vector files and index entries from a known good backup,
+  then verify again. Excluded and orphaned notes are never sent for verification.
+  If compatible data is unavailable, leave the migration incomplete. Neither
+  clearing storage nor retrying the whole vault is required to check it.
+- **Resume pending auto-embeddings** retries interrupted work and individual
+  failures after you correct the problem. A provider outage pauses the queue.
+  A length refusal leaves other edits running. Pending paths live in memory
+  until unload. After restart, verify storage first. Embedding commands may
+  incur charges for missing, modified or incompatible vectors.
+
 ## Consumer Plugins
 
 The following plugins use Vault Embeddings:

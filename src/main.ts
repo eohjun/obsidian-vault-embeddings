@@ -3,7 +3,7 @@
  * Centralized embedding storage for Obsidian vault
  */
 
-import { Plugin, TFile, Notice, debounce, normalizePath } from 'obsidian';
+import { Plugin, TFile, Notice, debounce } from 'obsidian';
 
 // Domain
 import type { IEmbeddingProvider, SearchResult, SearchOptions } from './core/domain';
@@ -39,6 +39,10 @@ export default class VaultEmbeddingsPlugin extends Plugin {
 
   // Auto-embed batch queue
   private pendingAutoEmbedFiles = new Set<string>();
+  private failedAutoEmbedFiles = new Set<string>();
+  private autoPaused = false;
+  private autoTarget = '';
+  private savingSettings = false;
   private processAutoEmbedDebounced: (() => void) | null = null;
   private batch: AbortController | null = null;
   private writes: Promise<void> = Promise.resolve();
@@ -84,6 +88,33 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: 'resume-auto-embedding',
+      name: 'Resume pending auto-embeddings',
+      callback: async () => {
+        if (this.batch || !this.processAutoEmbedDebounced) {
+          new Notice('Enable auto-embedding and wait for the current batch to finish.');
+          return;
+        }
+        this.autoPaused = false;
+        for (const path of this.failedAutoEmbedFiles) this.pendingAutoEmbedFiles.add(path);
+        this.failedAutoEmbedFiles.clear();
+        await this.processAutoEmbedQueue();
+      },
+    });
+
+    this.addCommand({
+      id: 'verify-stored-vectors',
+      name: 'Verify stored vectors (no API requests)',
+      callback: async () => {
+        try {
+          await this.runBatch('verify');
+        } catch {
+          new Notice('Vector verification stopped. Check the index and restore from backup if damaged.');
+        }
+      },
+    });
+
+    this.addCommand({
       id: 'cancel-embedding',
       name: 'Cancel current embedding batch',
       callback: () => this.batch?.abort(),
@@ -111,6 +142,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     console.log('Unloading Vault Embeddings Plugin');
     this.processAutoEmbedDebounced = null;
     this.pendingAutoEmbedFiles.clear();
+    this.failedAutoEmbedFiles.clear();
     this.unloaded = true;
     this.batch?.abort();
     this.embeddingService = null;
@@ -129,9 +161,14 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     this.processAutoEmbedDebounced = null;
     this.embeddingService = null;
     this.embeddingProvider = null;
-    await this.saveData(this.settings);
-    await this.writes;
-    if (!this.unloaded) await this.initializeServices();
+    this.savingSettings = true;
+    try {
+      await this.saveData(this.settings);
+      await this.writes;
+      if (!this.unloaded) await this.initializeServices();
+    } finally {
+      this.savingSettings = false;
+    }
   }
 
   /** 초기화 에러 메시지 (디버깅용) */
@@ -207,34 +244,56 @@ export default class VaultEmbeddingsPlugin extends Plugin {
    * Auto-embed 설정
    */
   private setupAutoEmbed(): void {
-    if (this.processAutoEmbedDebounced) {
-      this.processAutoEmbedDebounced = null;
+    const target = JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath]);
+    if (this.pendingAutoEmbedFiles.size && (!this.settings.autoEmbed || (this.autoTarget && this.autoTarget !== target))) {
+      this.pauseAutoEmbed();
     }
-    this.pendingAutoEmbedFiles.clear();
-
+    this.autoTarget = target;
     if (this.settings.autoEmbed && this.embeddingService) {
       this.processAutoEmbedDebounced = debounce(
         () => { this.processAutoEmbedQueue(); },
         this.settings.autoEmbedDelay,
-        false // trailing edge: process batch after edits settle
+        false
       );
+      if (!this.autoPaused && this.pendingAutoEmbedFiles.size) this.processAutoEmbedDebounced();
     }
   }
 
+  private pauseAutoEmbed(): void {
+    this.autoPaused = true;
+    new Notice('Auto-embedding paused. Check settings and storage, then run "Resume pending auto-embeddings".', 10000);
+  }
+
+  private queueAutoEmbed(file: TFile): void {
+    if (this.unloaded || !this.settings.autoEmbed || file.extension !== 'md') return;
+    if (!this.processAutoEmbedDebounced && !this.savingSettings) return;
+    this.failedAutoEmbedFiles.delete(file.path);
+    this.pendingAutoEmbedFiles.add(file.path);
+    if (!this.autoPaused) this.processAutoEmbedDebounced?.();
+  }
+
   private async processAutoEmbedQueue(): Promise<void> {
-    if (!this.embeddingService || !this.noteRepository) return;
+    if (this.autoPaused || !this.embeddingService || !this.noteRepository) return;
     if (this.batch || !this.processAutoEmbedDebounced || !this.pendingAutoEmbedFiles.size) return;
     const paths = [...this.pendingAutoEmbedFiles];
     this.pendingAutoEmbedFiles.clear();
     try {
-      await this.runBatch(false, undefined, undefined, paths);
-    } catch (error) {
-      console.error('Auto-embedding stopped:', error);
+      const result = await this.runBatch('all', undefined, undefined, paths);
+      if (result.failed) {
+        new Notice(`${result.failed} auto-embeddings failed. Check the files before running "Resume pending auto-embeddings".`);
+      }
+    } catch {
+      if (this.unloaded) return;
+      // A checkpoint may have failed. Reconcile saved vectors on explicit resume.
+      for (const path of paths) {
+        if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) this.pendingAutoEmbedFiles.add(path);
+      }
+      this.pauseAutoEmbed();
     }
   }
 
   private async runBatch(
-    staleOnly: boolean,
+    mode: 'all' | 'stale' | 'verify',
     onProgress?: ProgressCallback,
     signal?: AbortSignal,
     queuedPaths?: string[]
@@ -247,12 +306,23 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     signal?.addEventListener('abort', cancel);
     try {
       if (signal?.aborted) throw new Error('Embedding cancelled');
-      const paths = this.noteRepository.listPaths(this.settings.excludedFolders, queuedPaths);
-      return await this.write(service => service.embedPaths(paths, staleOnly, controller.signal, onProgress));
+      const paths = mode === 'verify' ? [] : this.noteRepository.listPaths(this.settings.excludedFolders, queuedPaths);
+      const report = (verified: number, unreadable: number, incompatible: number) => {
+        const counts = `${verified} verified, ${unreadable} unreadable, ${incompatible} incompatible`;
+        if (unreadable || incompatible) {
+          new Notice(`Index verification incomplete. ${counts}. Check backups and exclusions before retrying. See Verify stored vectors.`, 12000);
+        } else if (mode === 'verify') {
+          new Notice(`Stored vectors: ${counts}`);
+        }
+      };
+      return await this.write(service => service.embedPaths(
+        paths, mode === 'stale', controller.signal, onProgress, queuedPaths ? undefined : report,
+        queuedPaths ? path => this.failedAutoEmbedFiles.add(path) : undefined
+      ));
     } finally {
       signal?.removeEventListener('abort', cancel);
       this.batch = null;
-      if (this.pendingAutoEmbedFiles.size) this.processAutoEmbedDebounced?.();
+      if (!this.autoPaused && this.pendingAutoEmbedFiles.size) this.processAutoEmbedDebounced?.();
     }
   }
 
@@ -263,12 +333,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     // 노트 수정 시
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          if (this.processAutoEmbedDebounced) {
-            this.pendingAutoEmbedFiles.add(file.path);
-            this.processAutoEmbedDebounced();
-          }
-        }
+        if (file instanceof TFile) this.queueAutoEmbed(file);
       })
     );
 
@@ -277,56 +342,40 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       if (this.unloaded) return;
       this.registerEvent(
         this.app.vault.on('create', (file) => {
-          if (file instanceof TFile && file.extension === 'md' && this.processAutoEmbedDebounced) {
-            this.pendingAutoEmbedFiles.add(file.path);
-            this.processAutoEmbedDebounced();
-          }
+          if (file instanceof TFile) this.queueAutoEmbed(file);
         })
       );
     });
 
-    // 노트 삭제 시
     this.registerEvent(
-      this.app.vault.on('delete', async (file) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          if (this.embeddingService && this.noteRepository) {
-            try {
-              const noteId = this.noteRepository.generateNoteId(file.path);
-              const path = file.path;
-              this.pendingAutoEmbedFiles.delete(path);
-              await this.write(service => service.deleteEmbedding(noteId, path));
-              console.log(`Deleted embedding: ${file.path}`);
-            } catch (error) {
-              console.error(`Failed to delete embedding for ${file.path}:`, error);
-            }
-          }
-        }
+      this.app.vault.on('delete', async file => {
+        if (file instanceof TFile && file.extension === 'md') await this.removeOldPath(file.path);
       })
     );
 
-    // 노트 이름 변경 시
     this.registerEvent(
       this.app.vault.on('rename', async (file, oldPath) => {
         if (file instanceof TFile && file.extension === 'md') {
-          if (this.embeddingService && this.noteRepository) {
-            try {
-              // 이전 임베딩 삭제
-              const oldNoteId = this.noteRepository.generateNoteId(oldPath);
-              this.pendingAutoEmbedFiles.delete(oldPath);
-              await this.write(service => service.deleteEmbedding(oldNoteId, oldPath));
-
-              // 새 임베딩 생성
-              if (this.processAutoEmbedDebounced) {
-                this.pendingAutoEmbedFiles.add(file.path);
-                this.processAutoEmbedDebounced();
-              }
-            } catch (error) {
-              console.error(`Failed to handle rename for ${file.path}:`, error);
-            }
-          }
+          this.queueAutoEmbed(file);
+          await this.removeOldPath(oldPath);
         }
       })
     );
+  }
+
+  private async removeOldPath(path: string): Promise<void> {
+    this.pendingAutoEmbedFiles.delete(path);
+    this.failedAutoEmbedFiles.delete(path);
+    if (!this.embeddingService || !this.noteRepository) {
+      if (this.savingSettings) new Notice('Storage is changing. The old vector was retained. Verify stored vectors.');
+      return;
+    }
+    try {
+      const id = this.noteRepository.generateNoteId(path);
+      await this.write(service => service.deleteEmbedding(id, path));
+    } catch {
+      new Notice('Could not remove an old vector. Verify stored vectors.');
+    }
   }
 
   // ==================== Public API ====================
@@ -352,11 +401,11 @@ export default class VaultEmbeddingsPlugin extends Plugin {
    * 모든 노트 임베딩
    */
   async embedAllNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
-    return this.runBatch(false, onProgress, signal);
+    return this.runBatch('all', onProgress, signal);
   }
 
   async embedStaleNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
-    const { success, skipped, failed } = await this.runBatch(true, onProgress, signal);
+    const { success, skipped, failed } = await this.runBatch('stale', onProgress, signal);
     return { updated: success, skipped, failed };
   }
 
@@ -396,7 +445,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       return { mismatch: false };
     }
     const currentDimensions = getModelDimensions(this.settings.provider, this.settings.model);
-    if (stats.dimensions && stats.dimensions !== currentDimensions) {
+    if (stats.model !== this.settings.model || (stats.dimensions && stats.dimensions !== currentDimensions)) {
       return { mismatch: true, storedDimensions: stats.dimensions, currentDimensions };
     }
     return { mismatch: false };

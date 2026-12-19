@@ -4,6 +4,7 @@
  */
 
 import type {
+  NoteEmbedding,
   IEmbeddingProvider,
   IEmbeddingRepository,
   SearchResult,
@@ -16,6 +17,12 @@ export class SearchSimilarUseCase {
     private readonly embeddingProvider: IEmbeddingProvider,
     private readonly embeddingRepository: IEmbeddingRepository
   ) {}
+
+  private compatible(embedding: NoteEmbedding): boolean {
+    return embedding.provider === this.embeddingProvider.getProvider() &&
+      embedding.model === this.embeddingProvider.getModel() &&
+      embedding.dimensions === this.embeddingProvider.getDimensions();
+  }
 
   /**
    * 텍스트 쿼리로 유사 노트 검색
@@ -38,6 +45,7 @@ export class SearchSimilarUseCase {
     const results: SearchResult[] = [];
 
     for (const embedding of allEmbeddings) {
+      if (!this.compatible(embedding)) continue;
       // 제외 조건 체크
       if (excludeNoteIds.includes(embedding.noteId)) {
         continue;
@@ -70,7 +78,7 @@ export class SearchSimilarUseCase {
    */
   async findSimilarToNote(noteId: string, options?: SearchOptions): Promise<SearchResult[]> {
     const embedding = await this.embeddingRepository.findById(noteId);
-    if (!embedding) {
+    if (!embedding || !this.compatible(embedding)) {
       throw new Error(`Embedding not found for note: ${noteId}`);
     }
 
@@ -89,6 +97,7 @@ export class SearchSimilarUseCase {
     const results: SearchResult[] = [];
 
     for (const other of allEmbeddings) {
+      if (!this.compatible(other)) continue;
       if (excludeIds.includes(other.noteId)) {
         continue;
       }

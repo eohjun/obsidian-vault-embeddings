@@ -16,7 +16,8 @@ function classify(response: RequestUrlResponse): EmbeddingRequestError['kind'] {
       return 'service';
     }
     if (/context_length_exceeded|input_too_long|too_many_tokens/i.test(reasons) ||
-        /(?:input|content|text|payload|request body).{0,80}too (?:long|large)|too many tokens|maximum context length|(?:token count|input tokens?).{0,60}exceed|exceeds?.{0,40}token limit/i.test(message)) {
+        /(?:input|content|text|payload|request body).{0,80}too (?:long|large)|too many tokens|maximum context length/i.test(message) ||
+        /(?:token count|input tokens?|payload size).{0,60}exceed|exceeds?.{0,40}(?:token limit|maximum length)/i.test(message)) {
       return 'length';
     }
   } catch {

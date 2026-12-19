@@ -307,11 +307,12 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         warningEl.style.borderRadius = '8px';
         warningEl.style.color = 'var(--text-on-accent)';
 
-        warningEl.createEl('strong', { text: 'Dimension Mismatch Warning' });
+        warningEl.createEl('strong', { text: 'Stored model or dimensions differ' });
         warningEl.createEl('p', {
           text: `Stored embeddings use ${result.storedDimensions}d vectors. ` +
             `Current provider/model uses ${result.currentDimensions}d. ` +
-            `Run "Embed All" to re-embed all notes with the new provider.`,
+            'Run "Verify stored vectors" first. Check exclusions and restore damaged or missing files from backup. ' +
+            '"Embed All" may incur charges and cannot migrate excluded or orphaned notes.',
         });
 
         // Move warning to right after the h2

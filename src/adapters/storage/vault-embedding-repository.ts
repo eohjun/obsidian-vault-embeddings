@@ -95,16 +95,16 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
       const content = await this.readFile(filePath);
       const data = JSON.parse(content);
       const embedding = deserializeNoteEmbedding(data);
-      if (strict && (embedding.noteId !== noteId || !embedding.notePath ||
+      if (embedding.noteId !== noteId || !embedding.notePath ||
           !Number.isFinite(embedding.updatedAt.getTime()) || !embedding.contentHash ||
           !embedding.model || !embedding.provider ||
           !Array.isArray(embedding.vector) || !embedding.vector.length ||
-          embedding.vector.length !== embedding.dimensions || !embedding.vector.every(Number.isFinite))) {
+          embedding.vector.length !== embedding.dimensions || !embedding.vector.every(Number.isFinite)) {
         throw new Error('Invalid stored embedding');
       }
       return embedding;
-    } catch (error) {
-      if (strict) throw error;
+    } catch {
+      if (strict) throw new Error('Cannot read stored vector. Restore a valid backup and verify stored vectors.');
       return null;
     }
   }
@@ -133,7 +133,8 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
 
     for (const noteId of Object.keys(index.notes)) {
       const embedding = await this.findById(noteId);
-      if (embedding) {
+      if (embedding && embedding.notePath === index.notes[noteId].path &&
+          embedding.contentHash === index.notes[noteId].contentHash) {
         embeddings.push(embedding);
       }
     }

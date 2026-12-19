@@ -49,6 +49,11 @@ export class EmbedNoteUseCase {
     if ((existing && existing.notePath !== note.path) || (indexed && indexed.path !== note.path)) {
       throw new Error('Embedding ID belongs to another note');
     }
+    if (existing && existing.model === this.embeddingProvider.getModel() &&
+        existing.provider === this.embeddingProvider.getProvider() &&
+        existing.dimensions !== this.embeddingProvider.getDimensions()) {
+      throw new Error('Unexpected stored vector dimensions. Verify stored vectors before retrying.');
+    }
     if (existing && isHashEqual(existing.contentHash, currentHash) &&
         (staleOnly || (existing.provider === this.embeddingProvider.getProvider() &&
           existing.model === this.embeddingProvider.getModel()))) {

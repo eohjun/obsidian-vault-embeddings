@@ -4,6 +4,7 @@
  */
 
 import type {
+  EmbeddingIndex,
   NoteEmbedding,
   IEmbeddingProvider,
   IEmbeddingRepository,
@@ -87,7 +88,9 @@ export class EmbeddingService {
     paths: string[],
     staleOnly: boolean,
     signal: AbortSignal,
-    onProgress?: ProgressCallback
+    onProgress?: ProgressCallback,
+    onVerified?: (verified: number, unreadable: number, incompatible: number) => void,
+    onFailure?: (path: string) => void
   ): Promise<{ success: number; skipped: number; failed: number }> {
     const index = await this.embeddingRepository.reloadIndex();
     const progress: BatchEmbedProgress = {
@@ -119,7 +122,8 @@ export class EmbeddingService {
           if (result.wasUpdated) consecutiveUnknown = 0;
           const embedding = result.embedding;
           if (await this.embeddingRepository.stageIndexEntry(embedding)) pending++;
-          if (embedding.model === currentModel && embedding.dimensions === currentDimensions) {
+          if (embedding.model === currentModel && embedding.dimensions === currentDimensions &&
+              embedding.provider === this.embeddingProvider.getProvider()) {
             confirmed.add(embedding.noteId);
           }
           if (!result.wasUpdated) progress.skipped++;
@@ -133,15 +137,22 @@ export class EmbeddingService {
             if (error.status) inputErrors.add(error.status);
           }
           progress.failed++;
+          onFailure?.(path);
         }
         if (pending >= 128) {
           await this.embeddingRepository.flushIndex();
           pending = 0;
         }
       }
-      // Only advertise a model migration once all indexed vectors agree.
-      if (confirmed.size && confirmed.size === index.totalNotes) {
-        await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
+      // Never read unrelated vectors for a background edit.
+      if (onVerified && !signal.aborted) {
+        const counts = await this.verifyRemaining(index, confirmed, signal);
+        if (signal.aborted) throw new Error('Embedding cancelled');
+        if (confirmed.size && confirmed.size === index.totalNotes) {
+          await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
+        }
+        await this.embeddingRepository.flushIndex();
+        onVerified(confirmed.size, counts.unreadable, counts.incompatible);
       }
     } finally {
       if (progress.failed) {
@@ -158,6 +169,39 @@ export class EmbeddingService {
       skipped: progress.skipped,
       failed: progress.failed,
     };
+  }
+
+  // Excluded and orphaned entries can still contain compatible vectors.
+  // Inspect stored metadata without reading source notes or making requests.
+  private async verifyRemaining(index: EmbeddingIndex, confirmed: Set<string>, signal: AbortSignal) {
+    let unreadable = 0;
+    let incompatible = 0;
+    let lastYield = performance.now();
+    for (const id of Object.keys(index.notes)) {
+      if (confirmed.has(id)) continue;
+      if (performance.now() - lastYield >= 8) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        lastYield = performance.now();
+      }
+      if (signal.aborted) break;
+      try {
+        const vector = await this.embeddingRepository.findById(id, true);
+        const entry = index.notes[id];
+        if (!vector || vector.notePath !== entry.path || vector.contentHash !== entry.contentHash ||
+            this.noteRepository.generateNoteId(entry.path) !== id) {
+          unreadable++;
+        } else if (vector.model !== this.embeddingProvider.getModel() ||
+            vector.provider !== this.embeddingProvider.getProvider() ||
+            vector.dimensions !== this.embeddingProvider.getDimensions()) {
+          incompatible++;
+        } else {
+          confirmed.add(id);
+        }
+      } catch {
+        unreadable++;
+      }
+    }
+    return {unreadable, incompatible};
   }
 
   /**

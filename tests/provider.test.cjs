@@ -121,16 +121,18 @@ test('stop global and unknown client errors without disclosing a response', asyn
 });
 
 test('known length refusals continue and an accepted request breaks the unknown streak', async () => {
-  const v = fixture(7, 0, true);
+  const v = fixture(9, 0, true);
   const plugin = await v.load();
   const original = v.host.requestUrl;
   const errors = [
     {status: 413},
+    {status: 400, json: {error: {message: 'Request payload size exceeds the limit.'}}},
+    {status: 400, json: {error: {message: 'Input exceeds maximum length of 2048 tokens'}}},
     {status: 422, json: {error: {code: 'context_length_exceeded'}}},
     {status: 400, json: {error: {message: 'The input content is too long.'}}},
     {status: 400}, null, {status: 422}, null,
   ];
   v.host.requestUrl = async req => errors.shift() ?? original(req);
-  assert.deepEqual(await plugin.embedAllNotes(), {success: 2, skipped: 0, failed: 5});
+  assert.deepEqual(await plugin.embedAllNotes(), {success: 2, skipped: 0, failed: 7});
   assert.equal(errors.length, 0);
 });

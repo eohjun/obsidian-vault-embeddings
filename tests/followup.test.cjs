@@ -2,7 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {fixture, index, location} = require('./vault.cjs');
 
-test('compatible orphaned and excluded entries do not block model metadata repair', async () => {
+test('unverified excluded and orphaned entries preserve the global model label', async () => {
   const v = fixture(3, 3, true);
   const previous = JSON.parse(v.data.get(index));
   previous.model = 'text-embedding-004';
@@ -13,7 +13,8 @@ test('compatible orphaned and excluded entries do not block model metadata repai
   const plugin = await v.load();
   plugin.settings.excludedFolders.push(v.notes[1].path);
   assert.equal((await plugin.embedAllNotes()).skipped, 1);
-  assert.equal((await plugin.hasProviderMismatch()).mismatch, false);
+  assert.equal((await plugin.hasProviderMismatch()).mismatch, true);
+  assert.equal(v.stats.vectorReads, 1);
   assert.equal(v.stats.requests, 0);
   assert.equal(v.stats.reads, 1);
   assert.equal(JSON.parse(v.data.get(index)).totalNotes, 3);
@@ -33,14 +34,14 @@ test('a damaged or incompatible vector is preserved and cannot contaminate searc
   v.put(other, JSON.stringify(foreign));
   plugin.settings.excludedFolders.push(v.notes[2].path);
   await plugin.commands['embed-all-notes']();
-  assert.match(v.notices.join(' '), /1 unreadable.*1 incompatible/);
+  assert.match(v.notices.join(' '), /0 incompatible.*1 unreadable/s);
   assert.equal(v.data.get(damaged), '{');
   assert.equal(v.data.get(other), JSON.stringify(foreign));
   assert.deepEqual(await plugin.findSimilarToNote(v.notes[0].path, {threshold: -1}), []);
   v.put(damaged, backup);
   v.put(other, good);
   await plugin.commands['verify-stored-vectors']();
-  assert.match(v.notices.at(-1), /3 verified/);
+  assert.match(v.notices.at(-1), /2 verified/);
   assert.equal(v.stats.requests, 0);
   assert.equal(v.stats.vectorWrites, 0);
   v.verify();
@@ -119,8 +120,9 @@ test('verification leaves a missing orphan and its previous model declaration in
   v.put(index, JSON.stringify(previous));
   const plugin = await v.load();
   await plugin.commands['verify-stored-vectors']();
-  assert.match(v.notices.at(-1), /1 unreadable/);
-  assert.equal(v.stats.requests + v.stats.reads + v.stats.indexWrites, 0);
+  assert.match(v.notices.at(-1), /1 orphaned/);
+  assert.equal(v.stats.reads, 1);
+  assert.equal(v.stats.requests + v.stats.indexWrites, 0);
   assert.deepEqual(JSON.parse(v.data.get(index)), previous);
   assert.equal((await plugin.hasProviderMismatch()).mismatch, true);
 });

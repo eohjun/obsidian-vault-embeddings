@@ -25,45 +25,43 @@ export class EmbedNoteUseCase {
     private readonly noteRepository: INoteRepository
   ) {}
 
-  /**
-   * 노트 임베딩 생성 (신규 또는 업데이트)
-   */
+  async inspect(note: NoteContent) {
+    const {noteId, path} = note;
+    const indexed = (await this.embeddingRepository.getIndex()).notes[noteId];
+    if (indexed && indexed.path !== path) throw new Error('Embedding ID belongs to another note');
+    const currentHash = await generateContentHash(note.content);
+    if (!this.noteRepository.hasFile(path)) throw new Error('Note unavailable');
+    const existing = await this.embeddingRepository.findById(noteId, true);
+    if (existing && existing.notePath !== path) throw new Error('Embedding ID belongs to another note');
+    const incompatible = !!existing && (existing.model !== this.embeddingProvider.getModel() ||
+      existing.provider !== this.embeddingProvider.getProvider() ||
+      existing.dimensions !== this.embeddingProvider.getDimensions());
+    const stale = !!existing && !isHashEqual(existing.contentHash, currentHash);
+    const indexOnly = !!existing && !stale && !incompatible &&
+      (!indexed || indexed.contentHash !== currentHash || indexed.updatedAt !== existing.updatedAt.toISOString());
+    return {existing, currentHash, incompatible, stale, indexOnly};
+  }
+
   async execute(
     noteId: string,
     preloadedNote?: NoteContent,
     staleOnly = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    allowRequest = true
   ): Promise<EmbedNoteResult> {
-    // 노트 내용 조회
     const note = preloadedNote ?? await this.noteRepository.findById(noteId);
-    if (!note) {
-      throw new Error(`Note not found: ${noteId}`);
-    }
-
-    // contentHash 계산
-    const currentHash = await generateContentHash(note.content);
-
-    // The vector can be newer than the last successful index checkpoint.
-    const indexed = (await this.embeddingRepository.getIndex()).notes[noteId];
-    const existing = await this.embeddingRepository.findById(noteId, true);
-    if ((existing && existing.notePath !== note.path) || (indexed && indexed.path !== note.path)) {
-      throw new Error('Embedding ID belongs to another note');
-    }
-    if (existing && existing.model === this.embeddingProvider.getModel() &&
-        existing.provider === this.embeddingProvider.getProvider() &&
-        existing.dimensions !== this.embeddingProvider.getDimensions()) {
-      throw new Error('Unexpected stored vector dimensions. Verify stored vectors before retrying.');
-    }
-    if (existing && isHashEqual(existing.contentHash, currentHash) &&
-        (staleOnly || (existing.provider === this.embeddingProvider.getProvider() &&
-          existing.model === this.embeddingProvider.getModel()))) {
+    if (!note) throw new Error('Note not found');
+    const {existing, currentHash, incompatible, stale} = await this.inspect(note);
+    if (existing && !stale && (staleOnly || !incompatible)) {
       return {embedding: existing, wasUpdated: false, reason: 'skipped'};
     }
-
+    if (!allowRequest || !this.noteRepository.hasFile(note.path)) {
+      throw new Error('Note changed since verification. Verify again.');
+    }
     if (signal?.aborted) throw new Error('Embedding cancelled');
     const vector = await this.embeddingProvider.embed(note.content);
     if (!Array.isArray(vector) || vector.length !== this.embeddingProvider.getDimensions() ||
-        !vector.every(Number.isFinite)) {
+        !vector.every(Number.isFinite) || !vector.some(value => value !== 0)) {
       throw new Error('Invalid embedding response');
     }
 

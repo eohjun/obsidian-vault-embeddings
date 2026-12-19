@@ -101,6 +101,7 @@ function fixture(count, seed, small = false) {
     put(path, text);
   }
   const vault = {
+    getAllLoadedFiles() { return [...files.values()]; },
     getMarkdownFiles() { stats.lists++; return [...notes, new TFile('excluded/test.md')]; },
     getAbstractFileByPath: path => files.get(path) ?? null,
     async cachedRead(f) {
@@ -140,10 +141,20 @@ function fixture(count, seed, small = false) {
     addEventListener(event, fn) { this[event] = fn; }
   }
   class Setting {
-    setName() { return this; }
+    setName(name) { this.name = name; return this; }
     setDesc() { return this; }
     addText() { return this; }
-    addDropdown() { return this; }
+    addDropdown(fn) {
+      if (this.name === 'Included Folder') {
+        hooks.folders = [];
+        fn({
+          addOption(value) { hooks.folders.push(value); return this; },
+          setValue(value) { hooks.folder = value; return this; },
+          onChange(fn) { hooks.changeFolder = fn; return this; },
+        });
+      }
+      return this;
+    }
     addToggle() { return this; }
     addSlider() { return this; }
     addButton(fn) { fn(this); return this; }
@@ -159,7 +170,7 @@ function fixture(count, seed, small = false) {
       open() { hooks.modal = this; this.onOpen(); }
       close() { this.onClose(); }
     },
-    PluginSettingTab: class { containerEl = new Element(); },
+    PluginSettingTab: class { constructor(app) { this.app = app; } containerEl = new Element(); },
     Notice: class { constructor(text) { notices.push(text); } },
     normalizePath: path => path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''),
     debounce: fn => { hooks.debounced = fn; return () => {}; },
@@ -173,15 +184,15 @@ function fixture(count, seed, small = false) {
   async function load() {
     const mod = {};
     const source = readFileSync(process.env.BUNDLE || 'main.js', 'utf8');
-    new Function('module', 'require', 'console', source)(mod, name => {
+    new Function('module', 'require', 'console', 'confirm', source)(mod, name => {
       assert.equal(name, 'obsidian');
       return host;
-    }, {log() {}, error(...args) { hooks.error?.(...args); }});
+    }, {log() {}, error(...args) { hooks.error?.(...args); }}, message => hooks.confirm?.(message) ?? true);
     const plugin = new mod.exports.default();
     if (hooks.loadData) plugin.loadData = hooks.loadData;
     plugin.app = {vault, workspace: {onLayoutReady: fn => hooks.layout ? hooks.layout(fn) : fn(), getActiveFile: () => notes[0]}};
     await plugin.onload();
-    assert.ok(plugin.isConfigured());
+    assert.equal(plugin.isConfigured(), !hooks.noKey);
     return plugin;
   }
   function verify() {

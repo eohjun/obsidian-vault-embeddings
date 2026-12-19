@@ -44,15 +44,10 @@ export interface IEmbeddingRepository {
   findByPath(notePath: string): Promise<NoteEmbedding | null>;
 
   /**
-   * 모든 임베딩 조회
-   */
-  findAll(): Promise<NoteEmbedding[]>;
-
-  /**
    * 임베딩 삭제
    * @param noteId 노트 ID
    */
-  delete(noteId: string): Promise<void>;
+  delete(noteId: string, flush?: boolean): Promise<void>;
 
   /**
    * 임베딩 존재 여부 확인
@@ -70,7 +65,7 @@ export interface IEmbeddingRepository {
   stageIndexEntry(embedding: NoteEmbedding): Promise<boolean>;
   setIndexModel(model: string, dimensions: number): Promise<void>;
   flushIndex(): Promise<void>;
-  reloadIndex(): Promise<EmbeddingIndex>;
+  reloadIndex(allowMissing?: boolean): Promise<EmbeddingIndex>;
 
   /**
    * 인덱스 조회
@@ -81,11 +76,6 @@ export interface IEmbeddingRepository {
    * 저장된 임베딩 수
    */
   count(): Promise<number>;
-
-  /**
-   * 모든 임베딩 삭제
-   */
-  clear(): Promise<void>;
 
   /**
    * 저장소 초기화 (폴더 생성 등)

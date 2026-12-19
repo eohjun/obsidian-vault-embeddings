@@ -2,7 +2,7 @@
  * Settings Tab
  */
 
-import { App, PluginSettingTab, Setting, Notice } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, TFolder } from 'obsidian';
 import type VaultEmbeddingsPlugin from '../main';
 import { ProgressModal } from '../ui/progress-modal';
 import {
@@ -142,6 +142,25 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName('Included Folder')
+      .setDesc('Embed and search one folder and its subfolders. Exclusions win. Changing scope keeps saved vectors.')
+      .addDropdown(dropdown => {
+        const current = this.plugin.settings.includeFolder;
+        dropdown.addOption('', 'All folders');
+        const paths = this.app.vault.getAllLoadedFiles()
+          .filter(file => file instanceof TFolder && file.path !== '/')
+          .map(file => file.path).sort();
+        for (const path of paths) dropdown.addOption(path, path);
+        if (current !== '' && !paths.includes(current)) {
+          dropdown.addOption(current, 'Unavailable folder (no expansion)');
+        }
+        dropdown.setValue(current).onChange(async value => {
+          this.plugin.settings.includeFolder = value;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
       .setName('Excluded Folders')
       .setDesc('Folders to exclude from embedding (comma-separated)')
       .addText((text) =>
@@ -188,8 +207,13 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     containerEl.createEl('h3', { text: 'Actions' });
 
     new Setting(containerEl)
+      .setName('Verify stored vectors')
+      .setDesc('Compare current notes, vectors and index locally. Estimate requests for Embed All without sending data.')
+      .addButton(button => button.setButtonText('Verify').onClick(() => this.plugin.showVerification()));
+
+    new Setting(containerEl)
       .setName('Embed All Notes')
-      .setDesc('Generate embeddings for all notes in the vault')
+      .setDesc('Preview the active scope and repair missing, modified or incompatible embeddings.')
       .addButton((button) => {
         button
           .setButtonText('Embed All')
@@ -216,7 +240,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
                   message: `Processing: ${success} / ${attempted} (${progress.skipped} skipped, ${progress.failed} failed)`,
                   percentage: pct,
                 });
-              }, modal.signal);
+              }, modal.signal, true);
 
               modal.setComplete(
                 `Complete! ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`
@@ -230,7 +254,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Update Stale Embeddings')
-      .setDesc('Only update embeddings for modified notes')
+      .setDesc('Repair missing and modified notes. With an included folder, also repair incompatible vectors.')
       .addButton((button) => {
         button.setButtonText('Update Stale').onClick(async () => {
           if (!this.plugin.isConfigured()) {
@@ -254,7 +278,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
                 message: `Checking: ${updated} updated / ${attempted} checked (${progress.skipped} unchanged)`,
                 percentage: pct,
               });
-            }, modal.signal);
+            }, modal.signal, true);
 
             modal.setComplete(
               `Complete! ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed`
@@ -268,18 +292,18 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Clear All Embeddings')
-      .setDesc('Delete all stored embeddings')
+      .setDesc('Delete indexed embeddings in the active scope only. Excluded vectors are retained.')
       .addButton((button) => {
         button
           .setButtonText('Clear All')
           .setWarning()
           .onClick(async () => {
-            const confirmed = confirm('Are you sure you want to delete all embeddings?');
+            const confirmed = confirm('Delete all indexed embeddings in the active scope?');
             if (!confirmed) return;
 
             try {
               await this.plugin.clearAllEmbeddings();
-              new Notice('All embeddings cleared');
+              new Notice('Scoped embeddings cleared');
             } catch (error) {
               new Notice('Clear failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
             }
@@ -311,7 +335,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         warningEl.createEl('p', {
           text: `Stored embeddings use ${result.storedDimensions}d vectors. ` +
             `Current provider/model uses ${result.currentDimensions}d. ` +
-            'Run "Verify stored vectors" first. Check exclusions and restore damaged or missing files from backup. ' +
+            'The label covers the whole storage folder. Verify the active scope before updating. ' +
             '"Embed All" may incur charges and cannot migrate excluded or orphaned notes.',
         });
 
@@ -333,10 +357,10 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
       const stats = await this.plugin.getStats();
 
       container.createEl('p', {
-        text: `Total embeddings: ${stats.totalEmbeddings}`,
+        text: `Indexed in scope: ${stats.totalEmbeddings}`,
       });
       container.createEl('p', {
-        text: `Model: ${stats.model || 'Not set'}`,
+        text: `Storage model label: ${stats.model || 'Not set'}`,
       });
       container.createEl('p', {
         text: `Provider: ${stats.provider || 'Not set'}`,

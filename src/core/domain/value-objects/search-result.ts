@@ -18,6 +18,8 @@ export interface SearchResult {
 }
 
 export interface SearchOptions {
+  includeFolder?: string;
+
   /** 최대 결과 수 */
   limit?: number;
 

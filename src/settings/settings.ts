@@ -23,6 +23,8 @@ export interface VaultEmbeddingsSettings {
   /** 임베딩에서 제외할 폴더 */
   excludedFolders: string[];
 
+  includeFolder: string;
+
   /** 자동 임베딩 활성화 (노트 수정 시) */
   autoEmbed: boolean;
 
@@ -40,6 +42,7 @@ export const DEFAULT_SETTINGS: VaultEmbeddingsSettings = {
   voyageaiApiKey: '',
   storagePath: '09_Embedded',
   excludedFolders: ['06_Meta', 'Templates'],
+  includeFolder: '',
   autoEmbed: true,
   autoEmbedDelay: 5000,
   model: 'text-embedding-3-small',

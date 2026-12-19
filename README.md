@@ -61,21 +61,39 @@ Connector     Architect       Detector
 2. Enter your OpenAI API key
 3. Configure storage path and exclusions
 
+### Limit this vault to the wiki
+
+Select `01_Wiki` in **Included Folder**. The selection applies to that folder
+and its descendants. `01_Wiki-old` stays outside. **Excluded Folders** always
+wins. Existing installations default to **All folders**. A missing or invalid
+restriction never falls back to the whole vault. Changing scope retains vectors.
+
+Use **Verify stored vectors** to check coverage locally, then **Update stale
+embeddings** to repair the wiki. The settings buttons and batch commands show
+the scope and estimated requests before transmission. Declining cancels the
+batch. Opening the vault, saving settings and verifying do not start a backfill.
+Search filters paths before reading vectors. It can send one query and never
+embeds source notes. **Clear All** deletes only indexed vectors in scope.
+
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | **Embed current note** | Generate embedding for active note |
-| **Embed all notes** | Embed all notes in vault (batch) |
-| **Update stale embeddings** | Re-embed only modified notes |
+| **Embed all notes** | Repair the active scope, including provider and model changes |
+| **Verify stored vectors (no API requests)** | Check source hashes, stored vectors and index locally |
+| **Update stale embeddings** | Repair missing and modified notes and index drift |
+| **Resume pending auto-embeddings** | Resume paused edits or retry failed edits |
 | **Cancel current embedding batch** | Finish the current request and stop before starting another |
 | **Show embedding statistics** | Display embedding coverage stats |
 
 In Settings, use **Cancel** or close the progress dialog to stop. A request
 already sent may still complete. Run the same action again to resume. A batch
 checks each stored vector against its note and can recover saved vectors that
-were missing from the last index checkpoint. **Update Stale** checks content
-changes. **Embed All** also checks for a provider or model change.
+were missing from the last index checkpoint. With an included folder, **Update
+Stale** also repairs provider, model and dimension changes. In **All folders**
+mode it retains the previous behavior for unchanged content. Use **Embed All**
+for a vault-wide model migration. Both actions respect exclusions.
 
 Each note uses one request. Google keeps its 0.3.2 request defaults. It may
 embed only part of a long note or reject it. A successful response does not
@@ -88,20 +106,21 @@ consecutive failures. There are no automatic request retries.
 
 ### Recovering incomplete work
 
-- Use **Verify stored vectors (no API requests)** to check indexed files against
-  the selected model and dimensions, including excluded notes and entries whose
-  source notes are gone. It reads stored vectors only. It corrects the model and
-  dimension labels only when every indexed vector matches. It cannot determine
-  whether Google used a whole note.
-- **Out of sync** means a readable, compatible vector has a different content
-  hash from its index entry. A checkpoint may have been interrupted. Processing
-  the note again reuses the vector if its hash matches the note and updates
-  the index. A changed note may require a new request.
-- For unreadable, missing or incompatible entries, back up the storage folder.
-  Restore matching vector files and index entries from a known good backup,
-  then verify again. Excluded and orphaned notes are never sent for verification.
-  If compatible data is unavailable, leave the migration incomplete. Neither
-  clearing storage nor retrying the whole vault is required to check it.
+- Verification compares each allowed Markdown file's current content hash to
+  the vector at its existing path-derived ID. It works without a configured key
+  and writes nothing. It cannot determine how much text a provider processed.
+- Missing vectors, changed content and incompatible models or dimensions need
+  requests. Matching vectors with missing or outdated index entries need only
+  a local checkpoint. An unreadable file, malformed vector or conflicting path
+  is blocked to avoid overwriting data. Check those files against backups.
+  Index entries without source notes are reported separately and retained.
+- An invalid index stops the batch. Restore it from a known good backup.
+  If the index is absent, explicit repair can reindex intact scoped vectors.
+  The model label describes the whole store. It may remain unchanged when
+  excluded or orphaned entries prevent checking the entire store.
+- More than ten edits in one automatic batch pause the queue. Review the
+  pending count before resuming. A request already sent can still incur a
+  charge if its note leaves scope while the request is running.
 - **Resume pending auto-embeddings** retries interrupted work and individual
   failures after you correct the problem. A provider outage pauses the queue.
   A length refusal leaves other edits running. Pending paths live in memory
@@ -127,6 +146,7 @@ The following plugins use Vault Embeddings:
 |---------|-------------|---------|
 | OpenAI API Key | API key for embedding generation | - |
 | Storage Path | Folder for embedding data | `09_Embedded` |
+| Included Folder | One vault-relative folder including descendants | All folders |
 | Excluded Folders | Folders to skip embedding | `06_Meta`, `Templates` |
 | Auto Embed | Enable auto-embedding on note change | true |
 | Auto Embed Delay | Debounce delay in ms | 5000 |
@@ -134,19 +154,24 @@ The following plugins use Vault Embeddings:
 
 ## API for Consumer Plugins
 
-Consumer plugins can access embeddings via file system:
+Use the plugin instance to respect this vault's scope. The optional
+`includeFolder` in search narrows it further. `isPathAllowed` checks Markdown
+paths against the settings, independent of file existence. Check the source
+path before passing text to a free-text query method.
 
 ```typescript
-// Read embedding data from 09_Embedded/
-const embeddingPath = '09_Embedded/embeddings.json';
-const data = await this.app.vault.adapter.read(embeddingPath);
-const embeddings = JSON.parse(data);
-
-// Search similar notes
-const results = embeddings.filter(e =>
-  cosineSimilarity(queryVector, e.vector) > threshold
-);
+if (plugin.isPathAllowed(path)) {
+  const results = await plugin.searchSimilar(query, { includeFolder: '01_Wiki', limit: 5 });
+}
+const report = await plugin.verifyStoredVectors();
 ```
+
+`report.total` counts allowed source notes. The mutually exclusive outcomes
+are `current`, `missing`, `incompatible`, `stale`, `indexOnly` and `blocked`.
+`orphaned` counts extra indexed paths. `indexModelMismatch` refers to the
+storage-wide label. `estimatedRequests` estimates **Embed All** with the
+current settings. Direct calls to `embedAllNotes()` or `embedStaleNotes()`
+explicitly start an update without a UI prompt. Use verification first.
 
 ## Development
 

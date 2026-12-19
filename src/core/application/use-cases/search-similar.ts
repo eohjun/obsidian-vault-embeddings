@@ -5,17 +5,21 @@
 
 import type {
   NoteEmbedding,
+  INoteRepository,
   IEmbeddingProvider,
   IEmbeddingRepository,
   SearchResult,
   SearchOptions,
 } from '../../domain';
-import { sortBySimilarity, filterByThreshold, limitResults } from '../../domain';
+import { inScope } from '../../domain/value-objects/scope';
+import { yieldWhenBusy } from '../services/yield';
+import { sortBySimilarity, limitResults } from '../../domain';
 
 export class SearchSimilarUseCase {
   constructor(
     private readonly embeddingProvider: IEmbeddingProvider,
-    private readonly embeddingRepository: IEmbeddingRepository
+    private readonly embeddingRepository: IEmbeddingRepository,
+    private readonly noteRepository: INoteRepository
   ) {}
 
   private compatible(embedding: NoteEmbedding): boolean {
@@ -24,107 +28,50 @@ export class SearchSimilarUseCase {
       embedding.dimensions === this.embeddingProvider.getDimensions();
   }
 
-  /**
-   * 텍스트 쿼리로 유사 노트 검색
-   */
-  async execute(query: string, options?: SearchOptions): Promise<SearchResult[]> {
-    const {
-      limit = 10,
-      threshold = 0.3,
-      excludeNoteIds = [],
-      excludeFolders = [],
-    } = options || {};
-
-    // 쿼리 임베딩 생성
-    const queryVector = await this.embeddingProvider.embed(query);
-
-    // 모든 임베딩 조회
-    const allEmbeddings = await this.embeddingRepository.findAll();
-
-    // 유사도 계산 및 필터링
-    const results: SearchResult[] = [];
-
-    for (const embedding of allEmbeddings) {
-      if (!this.compatible(embedding)) continue;
-      // 제외 조건 체크
-      if (excludeNoteIds.includes(embedding.noteId)) {
-        continue;
-      }
-
-      if (excludeFolders.some((folder) => embedding.notePath.startsWith(folder + '/'))) {
-        continue;
-      }
-
-      // 코사인 유사도 계산
-      const similarity = this.cosineSimilarity(queryVector, embedding.vector);
-
-      if (similarity >= threshold) {
-        results.push({
-          noteId: embedding.noteId,
-          notePath: embedding.notePath,
-          title: embedding.title,
-          similarity,
-        });
-      }
-    }
-
-    // 정렬 및 제한
-    const sorted = sortBySimilarity(results);
-    return limitResults(sorted, limit);
+  async execute(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
+    return this.search(options, () => this.embeddingProvider.embed(query));
   }
 
-  /**
-   * 특정 노트와 유사한 노트 검색
-   */
-  async findSimilarToNote(noteId: string, options?: SearchOptions): Promise<SearchResult[]> {
-    const embedding = await this.embeddingRepository.findById(noteId);
-    if (!embedding || !this.compatible(embedding)) {
-      throw new Error(`Embedding not found for note: ${noteId}`);
-    }
-
-    const {
-      limit = 10,
-      threshold = 0.3,
-      excludeNoteIds = [],
-      excludeFolders = [],
-    } = options || {};
-
-    // 자기 자신 제외
-    const excludeIds = [...excludeNoteIds, noteId];
-
-    // 모든 임베딩과 비교
-    const allEmbeddings = await this.embeddingRepository.findAll();
-    const results: SearchResult[] = [];
-
-    for (const other of allEmbeddings) {
-      if (!this.compatible(other)) continue;
-      if (excludeIds.includes(other.noteId)) {
-        continue;
-      }
-
-      if (excludeFolders.some((folder) => other.notePath.startsWith(folder + '/'))) {
-        continue;
-      }
-
-      const similarity = this.cosineSimilarity(embedding.vector, other.vector);
-
-      if (similarity >= threshold) {
-        results.push({
-          noteId: other.noteId,
-          notePath: other.notePath,
-          title: other.title,
-          similarity,
-        });
-      }
-    }
-
-    const sorted = sortBySimilarity(results);
-    return limitResults(sorted, limit);
+  async findSimilarToNote(path: string, options: SearchOptions = {}): Promise<SearchResult[]> {
+    const noteId = this.noteRepository.generateNoteId(path);
+    const index = await this.embeddingRepository.getIndex();
+    const entry = index.notes[noteId];
+    if (!entry || entry.path !== path || !this.allowed(noteId, path, options)) return [];
+    const source = await this.embeddingRepository.findById(noteId);
+    if (!source || !this.compatible(source) || source.notePath !== entry.path ||
+        source.contentHash !== entry.contentHash || !this.noteRepository.hasFile(entry.path)) return [];
+    return this.search(options, async () => source.vector, noteId);
   }
 
-  /**
-   * 코사인 유사도 계산
-   */
+  private allowed(id: string, path: string, options: SearchOptions): boolean {
+    const {includeFolder = '', excludeFolders = []} = options;
+    return inScope(path, includeFolder, excludeFolders) &&
+      this.noteRepository.hasFile(path) && this.noteRepository.generateNoteId(path) === id;
+  }
+
+  private async search(options: SearchOptions, query: () => Promise<number[]>, sourceId?: string) {
+    const {limit = 10, threshold = 0.3} = options;
+    const index = await this.embeddingRepository.getIndex();
+    const results: SearchResult[] = [];
+    const excluded = new Set(options.excludeNoteIds);
+    const pause = yieldWhenBusy();
+    let vector: number[] | undefined;
+    for (const id of Object.keys(index.notes)) {
+      await pause();
+      const entry = index.notes[id];
+      if (!entry || sourceId === id || excluded.has(id) || !this.allowed(id, entry.path, options)) continue;
+      const item = await this.embeddingRepository.findById(id);
+      if (!item || !this.compatible(item) || item.notePath !== entry.path ||
+          item.contentHash !== entry.contentHash || !this.noteRepository.hasFile(entry.path)) continue;
+      if (!vector) vector = await query();
+      const similarity = this.cosineSimilarity(vector, item.vector);
+      if (similarity >= threshold) {
+        results.push({noteId: id, notePath: item.notePath, title: item.title, similarity});
+      }
+    }
+    return limitResults(sortBySimilarity(results), limit);
+  }
+
   private cosineSimilarity(a: number[], b: number[]): number {
     if (a.length !== b.length) {
       throw new Error('Vector dimensions must match');

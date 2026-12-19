@@ -4,10 +4,17 @@
  */
 
 import { App, TFile, normalizePath } from 'obsidian';
+import { yieldWhenBusy } from '../../core/application/services/yield';
 import type { INoteRepository, NoteContent } from '../../core/domain';
 
 export class ObsidianNoteRepository implements INoteRepository {
-  constructor(private app: App) {}
+  constructor(private app: App, readonly allows: (path: string) => boolean) {}
+
+  hasFile(path: string): boolean {
+    if (!this.allows(path)) return false;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    return file instanceof TFile && file.path === path;
+  }
 
   /**
    * ID로 노트 조회
@@ -29,10 +36,11 @@ export class ObsidianNoteRepository implements INoteRepository {
    * 파일 경로로 노트 조회
    */
   async findByPath(path: string): Promise<NoteContent | null> {
+    if (!this.allows(path)) return null;
     const normalizedPath = normalizePath(path);
     const file = this.app.vault.getAbstractFileByPath(normalizedPath);
 
-    if (!(file instanceof TFile)) {
+    if (!(file instanceof TFile) || file.path !== path) {
       return null;
     }
 
@@ -80,11 +88,15 @@ export class ObsidianNoteRepository implements INoteRepository {
   /**
    * 제외 폴더를 제외한 모든 노트 조회
    */
-  listPaths(excludedFolders: string[], paths?: string[]): string[] {
-    const excluded = excludedFolders.map(folder => normalizePath(folder));
-    return (paths ?? this.app.vault.getMarkdownFiles().map(file => file.path))
-      .map(path => normalizePath(path))
-      .filter(path => !excluded.some(folder => path === folder || path.startsWith(folder + '/')));
+  async listPaths(signal: AbortSignal): Promise<string[]> {
+    const paths: string[] = [];
+    const pause = yieldWhenBusy();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      await pause();
+      if (signal.aborted) throw new Error('Embedding cancelled');
+      if (this.allows(file.path)) paths.push(file.path);
+    }
+    return paths;
   }
 
   /**
@@ -111,9 +123,10 @@ export class ObsidianNoteRepository implements INoteRepository {
 
   private async fileToNoteContent(file: TFile): Promise<NoteContent | null> {
     try {
+      if (!this.allows(file.path)) return null;
       const normalizedPath = normalizePath(file.path);
       const content = await this.app.vault.cachedRead(file);
-      if (normalizedPath !== normalizePath(file.path)) return null;
+      if (normalizedPath !== file.path || !this.allows(file.path)) return null;
 
       return {
         noteId: this.generateNoteId(file.path),

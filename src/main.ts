@@ -6,6 +6,8 @@
 import { Plugin, TFile, Notice, debounce } from 'obsidian';
 
 // Domain
+import { inScope } from './core/domain/value-objects/scope';
+import type { Verification } from './core/application/services/embedding-service';
 import type { IEmbeddingProvider, SearchResult, SearchOptions } from './core/domain';
 
 // Application
@@ -27,6 +29,9 @@ import {
 // Settings
 import { VaultEmbeddingsSettings, DEFAULT_SETTINGS } from './settings/settings';
 import { VaultEmbeddingsSettingTab } from './settings/settings-tab';
+
+// A sync or import can replay many events after layout readiness.
+const AUTO_BATCH_LIMIT = 10;
 
 export default class VaultEmbeddingsPlugin extends Plugin {
   settings!: VaultEmbeddingsSettings;
@@ -101,20 +106,14 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         this.autoPaused = false;
         for (const path of this.failedAutoEmbedFiles) this.pendingAutoEmbedFiles.add(path);
         this.failedAutoEmbedFiles.clear();
-        await this.processAutoEmbedQueue();
+        await this.processAutoEmbedQueue(true);
       },
     });
 
     this.addCommand({
       id: 'verify-stored-vectors',
       name: 'Verify stored vectors (no API requests)',
-      callback: async () => {
-        try {
-          await this.runBatch('verify');
-        } catch {
-          new Notice('Vector verification stopped. Check the index and restore from backup if damaged.');
-        }
-      },
+      callback: () => this.showVerification(),
     });
 
     this.addCommand({
@@ -165,6 +164,9 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     const revision = ++this.settingsRevision;
     const snapshot = { ...this.settings, excludedFolders: [...this.settings.excludedFolders] };
     this.batch?.abort();
+    for (const queue of [this.pendingAutoEmbedFiles, this.failedAutoEmbedFiles, this.deferredDeletes]) {
+      for (const path of queue) if (!this.isPathAllowed(path)) queue.delete(path);
+    }
     this.processAutoEmbedDebounced = null;
     this.embeddingService = null;
     this.embeddingProvider = null;
@@ -221,6 +223,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       console.log('Vault Embeddings: Creating repository...');
       const repository = new VaultEmbeddingRepository(this.app, {
         storagePath: this.settings.storagePath,
+        canSave: path => this.isPathAllowed(path),
       });
       
       console.log('Vault Embeddings: Initializing storage...');
@@ -236,10 +239,15 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         return;
       }
 
-      const notes = new ObsidianNoteRepository(this.app);
+      const notes = new ObsidianNoteRepository(this.app, path =>
+        revision === this.settingsRevision && !this.unloaded && this.isPathAllowed(path));
       const service = new EmbeddingService(provider, repository, notes);
       for (const path of this.deferredDeletes) {
         try {
+          if (!notes.allows(path)) {
+            this.deferredDeletes.delete(path);
+            continue;
+          }
           // Sync or recreation can make a deferred delete obsolete.
           const exists = await this.app.vault.adapter.exists(path);
           if (this.unloaded || revision !== this.settingsRevision) return;
@@ -273,7 +281,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
    * Auto-embed 설정
    */
   private setupAutoEmbed(): void {
-    const target = JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath]);
+    const target = JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath,
+      this.settings.includeFolder, this.settings.excludedFolders]);
     if (this.pendingAutoEmbedFiles.size && (!this.settings.autoEmbed || (this.autoTarget && this.autoTarget !== target))) {
       this.pauseAutoEmbed();
     }
@@ -294,7 +303,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   }
 
   private queueAutoEmbed(file: TFile): void {
-    if (this.unloaded || !this.settings.autoEmbed || file.extension !== 'md') return;
+    if (this.unloaded || !this.settings.autoEmbed || !this.isPathAllowed(file.path)) return;
     // Buffer through a reconnect, never through unconfigured use or first setup.
     if (this.activeStorage === null || !getActiveApiKey(this.settings)?.trim()) return;
     this.failedAutoEmbedFiles.delete(file.path);
@@ -302,11 +311,17 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     if (!this.autoPaused) this.processAutoEmbedDebounced?.();
   }
 
-  private async processAutoEmbedQueue(): Promise<void> {
+  private async processAutoEmbedQueue(resume = false): Promise<void> {
     if (this.autoPaused || !this.embeddingService || !this.noteRepository) return;
     if (this.batch || !this.processAutoEmbedDebounced || !this.pendingAutoEmbedFiles.size) return;
-    const paths = [...this.pendingAutoEmbedFiles];
+    const paths = [...this.pendingAutoEmbedFiles].filter(this.noteRepository.allows);
+    if (paths.length > AUTO_BATCH_LIMIT && (!resume ||
+        !confirm(`Resume ${paths.length} pending notes? Up to ${paths.length} embedding requests may be sent.`))) {
+      this.pauseAutoEmbed();
+      return;
+    }
     this.pendingAutoEmbedFiles.clear();
+    if (!paths.length) return;
     try {
       const result = await this.runBatch('all', undefined, undefined, paths);
       if (result.failed) {
@@ -316,44 +331,21 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       if (this.unloaded) return;
       // A checkpoint may have failed. Reconcile saved vectors on explicit resume.
       for (const path of paths) {
-        if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) this.pendingAutoEmbedFiles.add(path);
+        if (this.isPathAllowed(path) && this.app.vault.getAbstractFileByPath(path) instanceof TFile) this.pendingAutoEmbedFiles.add(path);
       }
       this.pauseAutoEmbed();
     }
   }
 
-  private async runBatch(
-    mode: 'all' | 'stale' | 'verify',
-    onProgress?: ProgressCallback,
-    signal?: AbortSignal,
-    queuedPaths?: string[]
-  ) {
+  private async withBatch<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>) {
     if (this.batch) throw new Error('An embedding batch is already running');
-    if (!this.noteRepository || !this.embeddingService) throw new Error('Embedding service not initialized');
     const controller = new AbortController();
     this.batch = controller;
     const cancel = () => controller.abort();
     signal?.addEventListener('abort', cancel);
     try {
-      if (signal?.aborted) throw new Error('Embedding cancelled');
-      const paths = mode === 'verify' ? [] : this.noteRepository.listPaths(this.settings.excludedFolders, queuedPaths);
-      const report = (verified: number, unreadable: number, incompatible: number, outOfSync: number) => {
-        const counts = `${verified} verified, ${unreadable} unreadable, ${incompatible} incompatible, ${outOfSync} out of sync`;
-        if (unreadable || incompatible || outOfSync) {
-          const advice = [
-            unreadable && 'Check missing or unreadable files against backups.',
-            incompatible && 'Check model settings and exclusions.',
-            outOfSync && 'Index hashes differ. Processing the note again reuses a matching saved vector.',
-          ].filter(Boolean).join(' ');
-          new Notice(`Index verification incomplete. ${counts}. ${advice}`, 12000);
-        } else if (mode === 'verify') {
-          new Notice(`Stored vectors: ${counts}`);
-        }
-      };
-      return await this.write(service => service.embedPaths(
-        paths, mode === 'stale', controller.signal, onProgress, queuedPaths ? undefined : report,
-        queuedPaths ? path => this.failedAutoEmbedFiles.add(path) : undefined
-      ));
+      if (signal?.aborted || this.unloaded) throw new Error('Embedding cancelled');
+      return await work(controller.signal);
     } finally {
       signal?.removeEventListener('abort', cancel);
       this.batch = null;
@@ -361,20 +353,70 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     }
   }
 
+  private async runBatch(
+    mode: 'all' | 'stale',
+    onProgress?: ProgressCallback,
+    signal?: AbortSignal,
+    queuedPaths?: string[],
+    preview = false
+  ) {
+    const notes = this.noteRepository;
+    if (!notes || !this.embeddingService) throw new Error('Embedding service not initialized');
+    // Preserve the legacy vault-wide stale command's model migration policy.
+    const staleOnly = mode === 'stale' && this.settings.includeFolder === '';
+    return this.withBatch(signal, stop => this.write(async service => {
+      const plan = preview ? await service.inspect(stop, staleOnly) : undefined;
+      if (stop.aborted) throw new Error('Embedding cancelled');
+      if (plan) {
+        const summary = this.describe(plan.report);
+        if (plan.report.estimatedRequests && !confirm(summary + '\nContinue with these requests?')) {
+          throw new Error('Embedding cancelled');
+        }
+        if (!plan.report.estimatedRequests) new Notice(summary, 12000);
+      }
+      return service.embedPaths(
+        plan?.targets ?? queuedPaths ?? await notes.listPaths(stop), staleOnly, stop, onProgress, plan,
+        queuedPaths ? path => {
+          if (this.isPathAllowed(path)) this.failedAutoEmbedFiles.add(path);
+        } : undefined
+      );
+    }));
+  }
+
+  private describe(report: Verification): string {
+    const scope = this.settings.includeFolder === '' ? 'All folders' : this.settings.includeFolder;
+    return [
+      `${scope} (exclusions applied) · ${report.total} notes`,
+      `${report.current} verified, ${report.missing} missing, ${report.stale} changed, ${report.incompatible} incompatible`,
+      `${report.indexOnly} out of sync (index only), ${report.blocked} unreadable or conflicting, ${report.orphaned} orphaned`,
+      report.indexModelMismatch && 'Storage-wide model label differs. Retained entries may use another model.',
+      report.blocked && 'Check blocked files against backups before retrying.',
+      `Estimated API requests: ${report.estimatedRequests}`,
+    ].filter(Boolean).join('\n');
+  }
+
+  async showVerification(): Promise<void> {
+    try {
+      new Notice(this.describe(await this.verifyStoredVectors()), 15000);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      new Notice(message === 'Embedding cancelled' ? 'Verification cancelled.' :
+        this.batch ? 'Wait for the active embedding batch.' : 'Verification stopped. Check the storage index.');
+    }
+  }
+
   /**
    * Vault 이벤트 등록
    */
   private registerVaultEvents(): void {
-    // 노트 수정 시
-    this.registerEvent(
-      this.app.vault.on('modify', (file) => {
-        if (file instanceof TFile) this.queueAutoEmbed(file);
-      })
-    );
-
     // Obsidian emits create for every existing file during initial vault load.
     this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
+      this.registerEvent(
+        this.app.vault.on('modify', file => {
+          if (file instanceof TFile) this.queueAutoEmbed(file);
+        })
+      );
       this.registerEvent(
         this.app.vault.on('create', (file) => {
           if (file instanceof TFile) this.queueAutoEmbed(file);
@@ -401,6 +443,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private async removeOldPath(path: string): Promise<void> {
     this.pendingAutoEmbedFiles.delete(path);
     this.failedAutoEmbedFiles.delete(path);
+    if (!this.isPathAllowed(path)) return;
     if (this.embeddingService && this.noteRepository) {
       try {
         const id = this.noteRepository.generateNoteId(path);
@@ -420,6 +463,23 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   }
 
   // ==================== Public API ====================
+
+  isPathAllowed(path: string): boolean {
+    return inScope(path, this.settings.includeFolder, this.settings.excludedFolders);
+  }
+
+  async verifyStoredVectors(signal?: AbortSignal): Promise<Verification> {
+    return this.withBatch(signal, async stop => {
+      if (this.embeddingService) return this.write(async service => (await service.inspect(stop)).report);
+      // Verification is local even before a key or storage folder has been configured.
+      await this.writes;
+      if (stop.aborted) throw new Error('Embedding cancelled');
+      const service = new EmbeddingService(createEmbeddingProvider(this.settings),
+        new VaultEmbeddingRepository(this.app, {storagePath: this.settings.storagePath}),
+        new ObsidianNoteRepository(this.app, path => !stop.aborted && this.isPathAllowed(path)));
+      return (await service.inspect(stop)).report;
+    });
+  }
 
   /**
    * 플러그인 설정 여부
@@ -441,12 +501,12 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   /**
    * 모든 노트 임베딩
    */
-  async embedAllNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
-    return this.runBatch('all', onProgress, signal);
+  async embedAllNotes(onProgress?: ProgressCallback, signal?: AbortSignal, preview = false) {
+    return this.runBatch('all', onProgress, signal, undefined, preview);
   }
 
-  async embedStaleNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
-    const { success, skipped, failed } = await this.runBatch('stale', onProgress, signal);
+  async embedStaleNotes(onProgress?: ProgressCallback, signal?: AbortSignal, preview = false) {
+    const { success, skipped, failed } = await this.runBatch('stale', onProgress, signal, undefined, preview);
     return { updated: success, skipped, failed };
   }
 
@@ -521,7 +581,9 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     if (!this.embeddingService) {
       return [];
     }
-    return this.embeddingService.searchSimilar(query, options);
+    const service = this.embeddingService;
+    const results = await service.searchSimilar(query, options);
+    return service === this.embeddingService ? results : [];
   }
 
   /**
@@ -531,8 +593,10 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     if (!this.embeddingService || !this.noteRepository) {
       return [];
     }
-    const noteId = this.noteRepository.generateNoteId(notePath);
-    return this.embeddingService.findSimilarToNote(noteId, options);
+    if (!this.isPathAllowed(notePath)) return [];
+    const service = this.embeddingService;
+    const results = await service.findSimilarToNote(notePath, options);
+    return service === this.embeddingService ? results : [];
   }
 
   // ==================== Commands ====================
@@ -549,8 +613,13 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       return;
     }
 
+    if (!this.isPathAllowed(activeFile.path)) {
+      new Notice('This note is outside the embedding scope.');
+      return;
+    }
     try {
-      const result = await this.write(service => service.embedNoteByPath(activeFile.path));
+      const path = activeFile.path;
+      const result = await this.write(service => service.embedNoteByPath(path));
 
       if (result.wasUpdated) {
         new Notice(`Embedded: ${activeFile.basename}`);
@@ -576,7 +645,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     new Notice('Starting embedding...');
 
     try {
-      const result = await this.embedAllNotes();
+      const result = await this.embedAllNotes(undefined, undefined, true);
 
       new Notice(
         `Complete! ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`
@@ -596,7 +665,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     new Notice('Updating stale embeddings...');
 
     try {
-      const result = await this.embedStaleNotes();
+      const result = await this.embedStaleNotes(undefined, undefined, true);
       new Notice(
         `Complete! ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed`
       );

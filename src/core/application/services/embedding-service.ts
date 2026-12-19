@@ -4,7 +4,6 @@
  */
 
 import type {
-  EmbeddingIndex,
   NoteEmbedding,
   IEmbeddingProvider,
   IEmbeddingRepository,
@@ -12,6 +11,7 @@ import type {
   SearchResult,
   SearchOptions,
 } from '../../domain';
+import { yieldWhenBusy } from './yield';
 import { EmbeddingRequestError } from '../../domain';
 import { EmbedNoteUseCase, type EmbedNoteResult } from '../use-cases/embed-note';
 import { SearchSimilarUseCase } from '../use-cases/search-similar';
@@ -34,6 +34,26 @@ export interface BatchEmbedProgress {
 
 export type ProgressCallback = (progress: BatchEmbedProgress) => void;
 
+export interface Verification {
+  total: number;
+  current: number;
+  missing: number;
+  stale: number;
+  incompatible: number;
+  indexOnly: number;
+  blocked: number;
+  orphaned: number;
+  estimatedRequests: number;
+  indexModelMismatch: boolean;
+}
+
+export interface RepairPlan {
+  report: Verification;
+  targets: string[];
+  requests: Set<string>;
+  confirmed: Set<string>;
+}
+
 export class EmbeddingService {
   private embedNoteUseCase: EmbedNoteUseCase;
   private searchSimilarUseCase: SearchSimilarUseCase;
@@ -48,7 +68,7 @@ export class EmbeddingService {
       embeddingRepository,
       noteRepository
     );
-    this.searchSimilarUseCase = new SearchSimilarUseCase(embeddingProvider, embeddingRepository);
+    this.searchSimilarUseCase = new SearchSimilarUseCase(embeddingProvider, embeddingRepository, noteRepository);
   }
 
   /**
@@ -84,32 +104,79 @@ export class EmbeddingService {
     return result;
   }
 
+  // Keep only paths and IDs. Never hold the vault's contents or vectors in a plan.
+  async inspect(signal: AbortSignal, staleOnly = false): Promise<RepairPlan> {
+    const index = await this.embeddingRepository.reloadIndex(true);
+    const paths = await this.noteRepository.listPaths(signal);
+    const report: Verification = {
+      total: paths.length, current: 0, missing: 0, stale: 0, incompatible: 0,
+      indexOnly: 0, blocked: 0, orphaned: 0, estimatedRequests: 0,
+      indexModelMismatch: !!index.totalNotes && (index.model !== this.embeddingProvider.getModel() ||
+        index.dimensions !== this.embeddingProvider.getDimensions()),
+    };
+    const pause = yieldWhenBusy();
+    const targets: string[] = [];
+    const requests = new Set<string>();
+    const confirmed = new Set<string>();
+    const sources = new Set(paths);
+    for (const path of paths) {
+      await pause();
+      if (signal.aborted) throw new Error('Embedding cancelled');
+      try {
+        const note = await this.noteRepository.findByPath(path);
+        if (!note) throw new Error('Note unavailable');
+        const {existing, stale, incompatible, indexOnly} = await this.embedNoteUseCase.inspect(note);
+        if (!existing) report.missing++;
+        else if (incompatible) report.incompatible++;
+        else if (stale) report.stale++;
+        else if (indexOnly) report.indexOnly++;
+        else {
+          report.current++;
+          confirmed.add(note.noteId);
+          continue;
+        }
+        if (staleOnly && incompatible && !stale) continue;
+        targets.push(path);
+        if (!indexOnly) requests.add(path);
+      } catch {
+        report.blocked++;
+      }
+    }
+    for (const id of Object.keys(index.notes)) {
+      await pause();
+      if (signal.aborted) throw new Error('Embedding cancelled');
+      const path = index.notes[id].path;
+      if (this.noteRepository.allows(path) && !sources.has(path)) report.orphaned++;
+    }
+    if (signal.aborted) throw new Error('Embedding cancelled');
+    report.estimatedRequests = requests.size;
+    return {report, targets, requests, confirmed};
+  }
+
   async embedPaths(
     paths: string[],
     staleOnly: boolean,
     signal: AbortSignal,
     onProgress?: ProgressCallback,
-    onVerified?: (verified: number, unreadable: number, incompatible: number, outOfSync: number) => void,
+    plan?: RepairPlan,
     onAutoFailure?: (path: string) => void
   ): Promise<{ success: number; skipped: number; failed: number }> {
-    const index = await this.embeddingRepository.reloadIndex();
+    const index = await this.embeddingRepository.reloadIndex(!onAutoFailure);
     const progress: BatchEmbedProgress = {
-      total: paths.length, completed: 0, skipped: 0, failed: 0, currentNote: null,
+      total: plan?.report.total ?? paths.length, completed: 0, skipped: 0,
+      failed: plan?.report.blocked ?? 0, currentNote: null,
     };
+    progress.completed = progress.skipped = progress.total - paths.length - progress.failed;
     const currentModel = this.embeddingProvider.getModel();
     const currentDimensions = this.embeddingProvider.getDimensions();
-    const confirmed = new Set<string>();
+    const confirmed = plan?.confirmed ?? new Set<string>();
     let pending = 0;
     let consecutiveUnknown = 0;
     const inputErrors = new Set<number>();
-    let lastYield = performance.now();
+    const pause = yieldWhenBusy();
     try {
       for (const path of paths) {
-        // Cached reads and promise continuations alone need not allow painting.
-        if (performance.now() - lastYield >= 8) {
-          await new Promise(resolve => setTimeout(resolve, 0));
-          lastYield = performance.now();
-        }
+        await pause();
         if (signal.aborted) break;
         progress.currentNote = path;
         onProgress?.(progress);
@@ -118,7 +185,9 @@ export class EmbeddingService {
           const note = await this.noteRepository.findByPath(path);
           if (signal.aborted) break;
           if (!note) throw new Error('Cannot read note');
-          const result = await this.embedNoteUseCase.execute(note.noteId, note, staleOnly, signal);
+          const result = await this.embedNoteUseCase.execute(
+            note.noteId, note, staleOnly, signal, plan?.requests.has(path)
+          );
           if (result.wasUpdated) consecutiveUnknown = 0;
           const embedding = result.embedding;
           if (await this.embeddingRepository.stageIndexEntry(embedding)) pending++;
@@ -145,15 +214,10 @@ export class EmbeddingService {
           pending = 0;
         }
       }
-      // Never read unrelated vectors for a background edit.
-      if (onVerified && !signal.aborted) {
-        const counts = await this.verifyRemaining(index, confirmed, signal);
-        if (signal.aborted) throw new Error('Embedding cancelled');
-        if (confirmed.size && confirmed.size === index.totalNotes) {
-          await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
-        }
-        await this.embeddingRepository.flushIndex();
-        onVerified(confirmed.size, counts.unreadable, counts.incompatible, counts.outOfSync);
+      // A partial scan cannot establish a global model for retained out-of-scope entries.
+      if (!onAutoFailure && !signal.aborted && confirmed.size && confirmed.size === index.totalNotes &&
+          Object.keys(index.notes).every(id => confirmed.has(id))) {
+        await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
       }
     } finally {
       if (progress.failed) {
@@ -172,42 +236,6 @@ export class EmbeddingService {
     };
   }
 
-  // Excluded and orphaned entries can still contain compatible vectors.
-  // Inspect stored metadata without reading source notes or making requests.
-  private async verifyRemaining(index: EmbeddingIndex, confirmed: Set<string>, signal: AbortSignal) {
-    let unreadable = 0;
-    let incompatible = 0;
-    let outOfSync = 0;
-    let lastYield = performance.now();
-    for (const id of Object.keys(index.notes)) {
-      if (confirmed.has(id)) continue;
-      if (performance.now() - lastYield >= 8) {
-        await new Promise(resolve => setTimeout(resolve, 0));
-        lastYield = performance.now();
-      }
-      if (signal.aborted) break;
-      try {
-        const vector = await this.embeddingRepository.findById(id, true);
-        const entry = index.notes[id];
-        if (!vector || vector.notePath !== entry.path ||
-            this.noteRepository.generateNoteId(entry.path) !== id) {
-          unreadable++;
-        } else if (vector.model !== this.embeddingProvider.getModel() ||
-            vector.provider !== this.embeddingProvider.getProvider() ||
-            vector.dimensions !== this.embeddingProvider.getDimensions()) {
-          incompatible++;
-        } else if (vector.contentHash !== entry.contentHash) {
-          outOfSync++;
-        } else {
-          confirmed.add(id);
-        }
-      } catch {
-        unreadable++;
-      }
-    }
-    return {unreadable, incompatible, outOfSync};
-  }
-
   /**
    * 텍스트 쿼리로 유사 노트 검색
    */
@@ -218,8 +246,8 @@ export class EmbeddingService {
   /**
    * 특정 노트와 유사한 노트 검색
    */
-  async findSimilarToNote(noteId: string, options?: SearchOptions): Promise<SearchResult[]> {
-    return this.searchSimilarUseCase.findSimilarToNote(noteId, options);
+  async findSimilarToNote(notePath: string, options?: SearchOptions): Promise<SearchResult[]> {
+    return this.searchSimilarUseCase.findSimilarToNote(notePath, options);
   }
 
   /**
@@ -227,8 +255,15 @@ export class EmbeddingService {
    */
   async getStats(): Promise<EmbeddingStats> {
     const index = await this.embeddingRepository.getIndex();
+    const pause = yieldWhenBusy();
+    let totalEmbeddings = 0;
+    for (const id of Object.keys(index.notes)) {
+      await pause();
+      const entry = index.notes[id];
+      if (entry && this.noteRepository.allows(entry.path)) totalEmbeddings++;
+    }
     return {
-      totalEmbeddings: index.totalNotes,
+      totalEmbeddings,
       model: index.model || this.embeddingProvider.getModel(),
       provider: this.embeddingProvider.getProvider(),
       dimensions: index.dimensions || this.embeddingProvider.getDimensions(),
@@ -241,9 +276,10 @@ export class EmbeddingService {
    */
   async deleteEmbedding(noteId: string, path: string): Promise<void> {
     const index = await this.embeddingRepository.reloadIndex();
-    const existing = await this.embeddingRepository.findById(noteId, true);
-    if ((existing && existing.notePath !== path) ||
+    if (!this.noteRepository.allows(path) ||
         (index.notes[noteId] && index.notes[noteId].path !== path)) return;
+    const existing = await this.embeddingRepository.findById(noteId, true);
+    if ((existing && existing.notePath !== path) || !this.noteRepository.allows(path)) return;
     await this.embeddingRepository.delete(noteId);
   }
 
@@ -251,7 +287,21 @@ export class EmbeddingService {
    * 모든 임베딩 삭제
    */
   async clearAllEmbeddings(): Promise<void> {
-    await this.embeddingRepository.clear();
+    const index = await this.embeddingRepository.reloadIndex();
+    const pause = yieldWhenBusy();
+    try {
+      for (const id of Object.keys(index.notes)) {
+        await pause();
+        const path = index.notes[id].path;
+        if (!this.noteRepository.allows(path) || this.noteRepository.generateNoteId(path) !== id) continue;
+        const stored = await this.embeddingRepository.findById(id, true);
+        if ((!stored || stored.notePath === path) && this.noteRepository.allows(path)) {
+          await this.embeddingRepository.delete(id, false);
+        }
+      }
+    } finally {
+      await this.embeddingRepository.flushIndex();
+    }
   }
 
   /**

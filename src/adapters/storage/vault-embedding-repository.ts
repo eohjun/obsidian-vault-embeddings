@@ -19,6 +19,7 @@ const INDEX_VERSION = '1.0.0';
 export interface VaultEmbeddingRepositoryConfig {
   /** 임베딩 저장 폴더 (기본: 09_Embedded) */
   storagePath: string;
+  canSave?: (path: string) => boolean;
   /** 임베딩 파일 폴더 (기본: embeddings) */
   embeddingsFolder: string;
 }
@@ -63,6 +64,10 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
    * 임베딩 저장
    */
   async save(embedding: NoteEmbedding): Promise<void> {
+    // A request may finish after the user has narrowed the scope.
+    if (this.config.canSave && !this.config.canSave(embedding.notePath)) {
+      throw new Error('Note is outside the current embedding scope.');
+    }
     const filePath = this.getEmbeddingPath(embedding.noteId);
     const serialized = serializeNoteEmbedding(embedding);
     const content = JSON.stringify(serialized, null, 2);
@@ -99,7 +104,8 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
           !Number.isFinite(embedding.updatedAt.getTime()) || !embedding.contentHash ||
           !embedding.model || !embedding.provider ||
           !Array.isArray(embedding.vector) || !embedding.vector.length ||
-          embedding.vector.length !== embedding.dimensions || !embedding.vector.every(Number.isFinite)) {
+          embedding.vector.length !== embedding.dimensions || !embedding.vector.every(Number.isFinite) ||
+          !embedding.vector.some((value) => value !== 0)) {
         throw new Error('Invalid stored embedding');
       }
       return embedding;
@@ -125,34 +131,16 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
   }
 
   /**
-   * 모든 임베딩 조회
-   */
-  async findAll(): Promise<NoteEmbedding[]> {
-    const index = await this.getIndex();
-    const embeddings: NoteEmbedding[] = [];
-
-    for (const noteId of Object.keys(index.notes)) {
-      const embedding = await this.findById(noteId);
-      if (embedding && embedding.notePath === index.notes[noteId].path &&
-          embedding.contentHash === index.notes[noteId].contentHash) {
-        embeddings.push(embedding);
-      }
-    }
-
-    return embeddings;
-  }
-
-  /**
    * 임베딩 삭제
    */
-  async delete(noteId: string): Promise<void> {
+  async delete(noteId: string, flush = true): Promise<void> {
     const filePath = this.getEmbeddingPath(noteId);
     const index = await this.getIndex();
     await this.deleteFile(filePath);
     if (index.notes[noteId]) {
       delete index.notes[noteId];
       this.dirty = true;
-      await this.flushIndex();
+      if (flush) await this.flushIndex();
     }
   }
 
@@ -218,8 +206,11 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     }
   }
 
-  async reloadIndex(): Promise<EmbeddingIndex> {
+  async reloadIndex(allowMissing = false): Promise<EmbeddingIndex> {
     this.indexCache = null;
+    if (allowMissing && !await this.fileExists(this.getIndexPath())) {
+      return this.indexCache = this.createEmptyIndex();
+    }
     return this.getIndex();
   }
 
@@ -252,24 +243,6 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
   async count(): Promise<number> {
     const index = await this.getIndex();
     return index.totalNotes;
-  }
-
-  /**
-   * 모든 임베딩 삭제
-   */
-  async clear(): Promise<void> {
-    const embeddingsPath = normalizePath(`${this.config.storagePath}/${this.config.embeddingsFolder}`);
-    const folder = this.app.vault.getAbstractFileByPath(embeddingsPath);
-
-    if (folder instanceof TFolder) {
-      for (const file of folder.children) {
-        if (file instanceof TFile) {
-          await this.app.vault.delete(file);
-        }
-      }
-    }
-
-    await this.saveIndex(this.createEmptyIndex());
   }
 
   // ==================== Private Methods ====================
@@ -374,9 +347,7 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
 
     // 인덱스에 없어도 adapter로 직접 읽기 시도 (Git 동기화 대응)
     try {
-      const content = await this.app.vault.adapter.read(path);
-      console.log(`Vault Embeddings: Used adapter.read for: ${path}`);
-      return content;
+      return await this.app.vault.adapter.read(path);
     } catch {
       throw new Error(`File not found: ${path}`);
     }

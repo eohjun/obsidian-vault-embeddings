@@ -35,7 +35,7 @@ export interface IEmbeddingRepository {
    * ID로 임베딩 조회
    * @param noteId 노트 ID
    */
-  findById(noteId: string): Promise<NoteEmbedding | null>;
+  findById(noteId: string, strict?: boolean): Promise<NoteEmbedding | null>;
 
   /**
    * 파일 경로로 임베딩 조회
@@ -66,16 +66,11 @@ export interface IEmbeddingRepository {
    */
   getContentHash(noteId: string): Promise<string | null>;
 
-  /**
-   * 인덱스 파일 업데이트
-   */
-  updateIndex(): Promise<void>;
-
-  /**
-   * 단일 임베딩 항목의 인덱스 증분 업데이트 (O(1))
-   * @param embedding 업데이트할 임베딩
-   */
-  updateIndexEntry(embedding: NoteEmbedding): Promise<void>;
+  /** Stage durable vectors and checkpoint their metadata together. */
+  stageIndexEntry(embedding: NoteEmbedding): Promise<boolean>;
+  setIndexModel(model: string, dimensions: number): Promise<void>;
+  flushIndex(): Promise<void>;
+  reloadIndex(): Promise<EmbeddingIndex>;
 
   /**
    * 인덱스 조회

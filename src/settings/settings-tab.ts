@@ -210,14 +210,14 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
                   message: `Processing: ${success} / ${attempted} (${progress.skipped} skipped, ${progress.failed} failed)`,
                   percentage: pct,
                 });
-              });
+              }, modal.signal);
 
               modal.setComplete(
                 `Complete! ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`
               );
             } catch (error) {
               const msg = error instanceof Error ? error.message : 'Unknown error';
-              modal.setError(`Failed: ${msg}`);
+              modal.setError(msg === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${msg}`);
             }
           });
       });
@@ -248,14 +248,14 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
                 message: `Checking: ${updated} updated / ${attempted} checked (${progress.skipped} unchanged)`,
                 percentage: pct,
               });
-            });
+            }, modal.signal);
 
             modal.setComplete(
               `Complete! ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed`
             );
           } catch (error) {
             const msg = error instanceof Error ? error.message : 'Unknown error';
-            modal.setError(`Failed: ${msg}`);
+            modal.setError(msg === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${msg}`);
           }
         });
       });

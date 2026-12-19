@@ -48,7 +48,7 @@ export interface INoteRepository {
    * 제외 폴더를 제외한 모든 노트 조회
    * @param excludedFolders 제외할 폴더 경로 배열
    */
-  findAllExcluding(excludedFolders: string[]): Promise<NoteContent[]>;
+  listPaths(excludedFolders: string[]): string[];
 
   /**
    * 노트 존재 여부 확인

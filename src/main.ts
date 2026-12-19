@@ -38,9 +38,22 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private embeddingService: EmbeddingService | null = null;
 
   // Auto-embed batch queue
-  private pendingAutoEmbedFiles: Map<string, TFile> = new Map();
+  private pendingAutoEmbedFiles = new Set<string>();
   private processAutoEmbedDebounced: (() => void) | null = null;
-  private autoEmbedProcessing = false;
+  private batch: AbortController | null = null;
+  private writes: Promise<void> = Promise.resolve();
+  private unloaded = false;
+
+  // Keep vector writes and index checkpoints ordered across vault events and commands.
+  private write<T>(operation: (service: EmbeddingService) => Promise<T>): Promise<T> {
+    const service = this.embeddingService;
+    const result = this.writes.then(() => {
+      if (!service || service !== this.embeddingService) throw new Error('Embedding service unavailable');
+      return operation(service);
+    });
+    this.writes = result.then(() => {}, () => {});
+    return result;
+  }
 
   async onload(): Promise<void> {
     console.log('Loading Vault Embeddings Plugin');
@@ -71,6 +84,12 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: 'cancel-embedding',
+      name: 'Cancel current embedding batch',
+      callback: () => this.batch?.abort(),
+    });
+
+    this.addCommand({
       id: 'show-embedding-stats',
       name: 'Show embedding statistics',
       callback: () => this.showStatsCommand(),
@@ -92,11 +111,13 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     console.log('Unloading Vault Embeddings Plugin');
     this.processAutoEmbedDebounced = null;
     this.pendingAutoEmbedFiles.clear();
-    this.autoEmbedProcessing = false;
+    this.unloaded = true;
+    this.batch?.abort();
     this.embeddingService = null;
     this.embeddingRepository = null;
     this.embeddingProvider = null;
     this.noteRepository = null;
+    await this.writes;
   }
 
   async loadSettings(): Promise<void> {
@@ -104,8 +125,13 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
+    this.batch?.abort();
+    this.processAutoEmbedDebounced = null;
+    this.embeddingService = null;
+    this.embeddingProvider = null;
     await this.saveData(this.settings);
-    await this.initializeServices();
+    await this.writes;
+    if (!this.unloaded) await this.initializeServices();
   }
 
   /** 초기화 에러 메시지 (디버깅용) */
@@ -197,38 +223,36 @@ export default class VaultEmbeddingsPlugin extends Plugin {
 
   private async processAutoEmbedQueue(): Promise<void> {
     if (!this.embeddingService || !this.noteRepository) return;
-    if (this.autoEmbedProcessing) {
-      // 이미 처리 중이면, 누적된 파일은 다음 라운드에서 처리
-      if (this.pendingAutoEmbedFiles.size > 0 && this.processAutoEmbedDebounced) {
-        this.processAutoEmbedDebounced();
-      }
-      return;
-    }
-
-    this.autoEmbedProcessing = true;
+    if (this.batch || !this.processAutoEmbedDebounced || !this.pendingAutoEmbedFiles.size) return;
+    const paths = [...this.pendingAutoEmbedFiles];
+    this.pendingAutoEmbedFiles.clear();
     try {
-      const filesToProcess = new Map(this.pendingAutoEmbedFiles);
-      this.pendingAutoEmbedFiles.clear();
+      await this.runBatch(false, undefined, undefined, paths);
+    } catch (error) {
+      console.error('Auto-embedding stopped:', error);
+    }
+  }
 
-      for (const [, file] of filesToProcess) {
-        const normalizedFilePath = normalizePath(file.path);
-        const isExcluded = this.settings.excludedFolders.some(
-          (folder) => normalizedFilePath.startsWith(normalizePath(folder) + '/')
-        );
-        if (isExcluded) continue;
-
-        try {
-          await this.embeddingService.embedNoteByPath(file.path);
-          console.log(`Auto-embedded: ${file.path}`);
-        } catch (error) {
-          console.error(`Auto-embed failed for ${file.path}:`, error);
-        }
-      }
+  private async runBatch(
+    staleOnly: boolean,
+    onProgress?: ProgressCallback,
+    signal?: AbortSignal,
+    queuedPaths?: string[]
+  ) {
+    if (this.batch) throw new Error('An embedding batch is already running');
+    if (!this.noteRepository || !this.embeddingService) throw new Error('Embedding service not initialized');
+    const controller = new AbortController();
+    this.batch = controller;
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel);
+    try {
+      if (signal?.aborted) throw new Error('Embedding cancelled');
+      const paths = this.noteRepository.listPaths(this.settings.excludedFolders, queuedPaths);
+      return await this.write(service => service.embedPaths(paths, staleOnly, controller.signal, onProgress));
     } finally {
-      this.autoEmbedProcessing = false;
-      if (this.pendingAutoEmbedFiles.size > 0 && this.processAutoEmbedDebounced) {
-        this.processAutoEmbedDebounced();
-      }
+      signal?.removeEventListener('abort', cancel);
+      this.batch = null;
+      if (this.pendingAutoEmbedFiles.size) this.processAutoEmbedDebounced?.();
     }
   }
 
@@ -241,24 +265,25 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       this.app.vault.on('modify', (file) => {
         if (file instanceof TFile && file.extension === 'md') {
           if (this.processAutoEmbedDebounced) {
-            this.pendingAutoEmbedFiles.set(file.path, file);
+            this.pendingAutoEmbedFiles.add(file.path);
             this.processAutoEmbedDebounced();
           }
         }
       })
     );
 
-    // 노트 생성 시
-    this.registerEvent(
-      this.app.vault.on('create', (file) => {
-        if (file instanceof TFile && file.extension === 'md') {
-          if (this.processAutoEmbedDebounced) {
-            this.pendingAutoEmbedFiles.set(file.path, file);
+    // Obsidian emits create for every existing file during initial vault load.
+    this.app.workspace.onLayoutReady(() => {
+      if (this.unloaded) return;
+      this.registerEvent(
+        this.app.vault.on('create', (file) => {
+          if (file instanceof TFile && file.extension === 'md' && this.processAutoEmbedDebounced) {
+            this.pendingAutoEmbedFiles.add(file.path);
             this.processAutoEmbedDebounced();
           }
-        }
-      })
-    );
+        })
+      );
+    });
 
     // 노트 삭제 시
     this.registerEvent(
@@ -267,7 +292,9 @@ export default class VaultEmbeddingsPlugin extends Plugin {
           if (this.embeddingService && this.noteRepository) {
             try {
               const noteId = this.noteRepository.generateNoteId(file.path);
-              await this.embeddingService.deleteEmbedding(noteId);
+              const path = file.path;
+              this.pendingAutoEmbedFiles.delete(path);
+              await this.write(service => service.deleteEmbedding(noteId, path));
               console.log(`Deleted embedding: ${file.path}`);
             } catch (error) {
               console.error(`Failed to delete embedding for ${file.path}:`, error);
@@ -285,11 +312,12 @@ export default class VaultEmbeddingsPlugin extends Plugin {
             try {
               // 이전 임베딩 삭제
               const oldNoteId = this.noteRepository.generateNoteId(oldPath);
-              await this.embeddingService.deleteEmbedding(oldNoteId);
+              this.pendingAutoEmbedFiles.delete(oldPath);
+              await this.write(service => service.deleteEmbedding(oldNoteId, oldPath));
 
               // 새 임베딩 생성
               if (this.processAutoEmbedDebounced) {
-                this.pendingAutoEmbedFiles.set(file.path, file);
+                this.pendingAutoEmbedFiles.add(file.path);
                 this.processAutoEmbedDebounced();
               }
             } catch (error) {
@@ -323,25 +351,13 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   /**
    * 모든 노트 임베딩
    */
-  async embedAllNotes(
-    onProgress?: ProgressCallback
-  ): Promise<{ success: number; skipped: number; failed: number }> {
-    if (!this.embeddingService) {
-      throw new Error('Embedding service not initialized');
-    }
-    return this.embeddingService.embedAllNotes(this.settings.excludedFolders, onProgress);
+  async embedAllNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
+    return this.runBatch(false, onProgress, signal);
   }
 
-  /**
-   * Stale 노트만 임베딩
-   */
-  async embedStaleNotes(
-    onProgress?: ProgressCallback
-  ): Promise<{ updated: number; skipped: number; failed: number }> {
-    if (!this.embeddingService) {
-      throw new Error('Embedding service not initialized');
-    }
-    return this.embeddingService.embedStaleNotes(this.settings.excludedFolders, onProgress);
+  async embedStaleNotes(onProgress?: ProgressCallback, signal?: AbortSignal) {
+    const { success, skipped, failed } = await this.runBatch(true, onProgress, signal);
+    return { updated: success, skipped, failed };
   }
 
   /**
@@ -351,7 +367,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     if (!this.embeddingService) {
       throw new Error('Embedding service not initialized');
     }
-    await this.embeddingService.clearAllEmbeddings();
+    if (this.batch) throw new Error('Cancel the embedding batch before clearing');
+    await this.write(service => service.clearAllEmbeddings());
   }
 
   /**
@@ -443,7 +460,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     }
 
     try {
-      const result = await this.embeddingService.embedNoteByPath(activeFile.path);
+      const result = await this.write(service => service.embedNoteByPath(activeFile.path));
 
       if (result.wasUpdated) {
         new Notice(`Embedded: ${activeFile.basename}`);
@@ -469,15 +486,14 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     new Notice('Starting embedding...');
 
     try {
-      const result = await this.embedAllNotes((progress) => {
-        console.log(`Progress: ${progress.completed}/${progress.total}`);
-      });
+      const result = await this.embedAllNotes();
 
       new Notice(
         `Complete! ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`
       );
     } catch (error) {
-      new Notice('Embedding failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      new Notice(message === 'Embedding cancelled' ? message : 'Embedding failed: ' + message);
     }
   }
 
@@ -495,7 +511,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         `Complete! ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed`
       );
     } catch (error) {
-      new Notice('Update failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      new Notice(message === 'Embedding cancelled' ? message : 'Update failed: ' + message);
     }
   }
 

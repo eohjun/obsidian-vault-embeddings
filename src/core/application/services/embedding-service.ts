@@ -11,7 +11,6 @@ import type {
   SearchResult,
   SearchOptions,
 } from '../../domain';
-import { generateContentHash, isHashEqual } from '../../domain';
 import { EmbedNoteUseCase, type EmbedNoteResult } from '../use-cases/embed-note';
 import { SearchSimilarUseCase } from '../use-cases/search-similar';
 
@@ -61,10 +60,10 @@ export class EmbeddingService {
    * 단일 노트 임베딩
    */
   async embedNote(noteId: string): Promise<EmbedNoteResult> {
+    await this.embeddingRepository.reloadIndex();
     const result = await this.embedNoteUseCase.execute(noteId);
-    if (result.wasUpdated) {
-      await this.embeddingRepository.updateIndexEntry(result.embedding);
-    }
+    await this.embeddingRepository.stageIndexEntry(result.embedding);
+    await this.embeddingRepository.flushIndex();
     return result;
   }
 
@@ -76,106 +75,73 @@ export class EmbeddingService {
     if (!note) {
       throw new Error(`Note not found at path: ${filePath}`);
     }
+    await this.embeddingRepository.reloadIndex();
     const result = await this.embedNoteUseCase.execute(note.noteId, note);
-    if (result.wasUpdated) {
-      await this.embeddingRepository.updateIndexEntry(result.embedding);
-    }
+    await this.embeddingRepository.stageIndexEntry(result.embedding);
+    await this.embeddingRepository.flushIndex();
     return result;
   }
 
-  /**
-   * 모든 노트 일괄 임베딩
-   */
-  async embedAllNotes(
-    excludeFolders: string[] = [],
+  async embedPaths(
+    paths: string[],
+    staleOnly: boolean,
+    signal: AbortSignal,
     onProgress?: ProgressCallback
   ): Promise<{ success: number; skipped: number; failed: number }> {
-    const notes = await this.noteRepository.findAllExcluding(excludeFolders);
-
+    const index = await this.embeddingRepository.reloadIndex();
     const progress: BatchEmbedProgress = {
-      total: notes.length,
-      completed: 0,
-      skipped: 0,
-      failed: 0,
-      currentNote: null,
+      total: paths.length, completed: 0, skipped: 0, failed: 0, currentNote: null,
     };
-
-    for (const note of notes) {
-      progress.currentNote = note.path;
-      onProgress?.(progress);
-
-      try {
-        const result = await this.embedNoteUseCase.execute(note.noteId);
-        if (result.reason === 'skipped') {
-          progress.skipped++;
+    const currentModel = this.embeddingProvider.getModel();
+    const currentDimensions = this.embeddingProvider.getDimensions();
+    const confirmed = new Set<string>();
+    let pending = 0;
+    let lastYield = performance.now();
+    try {
+      for (const path of paths) {
+        // Cached reads and promise continuations alone need not allow painting.
+        if (performance.now() - lastYield >= 8) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          lastYield = performance.now();
         }
-        progress.completed++;
-      } catch (error) {
-        console.error(`Failed to embed ${note.path}:`, error);
-        progress.failed++;
+        if (signal.aborted) break;
+        progress.currentNote = path;
+        onProgress?.(progress);
+        if (signal.aborted) break;
+        try {
+          const note = await this.noteRepository.findByPath(path);
+          if (signal.aborted) break;
+          if (!note) throw new Error('Cannot read note');
+          const result = await this.embedNoteUseCase.execute(note.noteId, note, staleOnly, signal);
+          const embedding = result.embedding;
+          if (await this.embeddingRepository.stageIndexEntry(embedding)) pending++;
+          if (embedding.model === currentModel && embedding.dimensions === currentDimensions) {
+            confirmed.add(embedding.noteId);
+          }
+          if (!result.wasUpdated) progress.skipped++;
+          progress.completed++;
+        } catch (error) {
+          if (signal.aborted) break;
+          console.error('Failed to embed note:', error);
+          progress.failed++;
+        }
+        if (pending >= 128) {
+          await this.embeddingRepository.flushIndex();
+          pending = 0;
+        }
       }
+      // Only advertise a model migration once all indexed vectors agree.
+      if (confirmed.size && confirmed.size === index.totalNotes) {
+        await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
+      }
+    } finally {
+      await this.embeddingRepository.flushIndex();
     }
-
+    if (signal.aborted) throw new Error('Embedding cancelled');
     progress.currentNote = null;
     onProgress?.(progress);
-
-    // 인덱스 업데이트
-    await this.embeddingRepository.updateIndex();
-
     return {
       success: progress.completed - progress.skipped,
-      skipped: progress.skipped,
-      failed: progress.failed,
-    };
-  }
-
-  /**
-   * stale 노트만 재임베딩
-   */
-  async embedStaleNotes(
-    excludeFolders: string[] = [],
-    onProgress?: ProgressCallback
-  ): Promise<{ updated: number; skipped: number; failed: number }> {
-    const notes = await this.noteRepository.findAllExcluding(excludeFolders);
-
-    const progress: BatchEmbedProgress = {
-      total: notes.length,
-      completed: 0,
-      skipped: 0,
-      failed: 0,
-      currentNote: null,
-    };
-
-    let updated = 0;
-
-    for (const note of notes) {
-      progress.currentNote = note.path;
-      onProgress?.(progress);
-
-      try {
-        const currentHash = await generateContentHash(note.content);
-        const existingHash = await this.embeddingRepository.getContentHash(note.noteId);
-
-        if (existingHash && isHashEqual(existingHash, currentHash)) {
-          progress.skipped++;
-        } else {
-          await this.embedNoteUseCase.execute(note.noteId);
-          updated++;
-        }
-        progress.completed++;
-      } catch (error) {
-        console.error(`Failed to embed ${note.path}:`, error);
-        progress.failed++;
-      }
-    }
-
-    progress.currentNote = null;
-    onProgress?.(progress);
-
-    await this.embeddingRepository.updateIndex();
-
-    return {
-      updated,
       skipped: progress.skipped,
       failed: progress.failed,
     };
@@ -212,9 +178,12 @@ export class EmbeddingService {
   /**
    * 특정 노트 임베딩 삭제
    */
-  async deleteEmbedding(noteId: string): Promise<void> {
+  async deleteEmbedding(noteId: string, path: string): Promise<void> {
+    const index = await this.embeddingRepository.reloadIndex();
+    const existing = await this.embeddingRepository.findById(noteId, true);
+    if ((existing && existing.notePath !== path) ||
+        (index.notes[noteId] && index.notes[noteId].path !== path)) return;
     await this.embeddingRepository.delete(noteId);
-    await this.embeddingRepository.updateIndex();
   }
 
   /**

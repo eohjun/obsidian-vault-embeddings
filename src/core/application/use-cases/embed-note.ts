@@ -28,7 +28,12 @@ export class EmbedNoteUseCase {
   /**
    * 노트 임베딩 생성 (신규 또는 업데이트)
    */
-  async execute(noteId: string, preloadedNote?: NoteContent): Promise<EmbedNoteResult> {
+  async execute(
+    noteId: string,
+    preloadedNote?: NoteContent,
+    staleOnly = false,
+    signal?: AbortSignal
+  ): Promise<EmbedNoteResult> {
     // 노트 내용 조회
     const note = preloadedNote ?? await this.noteRepository.findById(noteId);
     if (!note) {
@@ -38,29 +43,24 @@ export class EmbedNoteUseCase {
     // contentHash 계산
     const currentHash = await generateContentHash(note.content);
 
-    // 기존 임베딩 확인
-    const existingHash = await this.embeddingRepository.getContentHash(noteId);
-
-    // staleness 체크
-    if (existingHash && isHashEqual(existingHash, currentHash)) {
-      const existing = await this.embeddingRepository.findById(noteId);
-      if (existing) {
-        // 프로바이더/모델 변경 확인 — 변경 시 재임베딩 필요
-        const currentProvider = this.embeddingProvider.getProvider();
-        const currentModel = this.embeddingProvider.getModel();
-        if (existing.provider === currentProvider && existing.model === currentModel) {
-          return {
-            embedding: existing,
-            wasUpdated: false,
-            reason: 'skipped',
-          };
-        }
-        // 프로바이더/모델 변경 → 아래에서 재임베딩 진행
-      }
+    // The vector can be newer than the last successful index checkpoint.
+    const indexed = (await this.embeddingRepository.getIndex()).notes[noteId];
+    const existing = await this.embeddingRepository.findById(noteId, true);
+    if ((existing && existing.notePath !== note.path) || (indexed && indexed.path !== note.path)) {
+      throw new Error('Embedding ID belongs to another note');
+    }
+    if (existing && isHashEqual(existing.contentHash, currentHash) &&
+        (staleOnly || (existing.provider === this.embeddingProvider.getProvider() &&
+          existing.model === this.embeddingProvider.getModel()))) {
+      return {embedding: existing, wasUpdated: false, reason: 'skipped'};
     }
 
-    // 임베딩 생성
+    if (signal?.aborted) throw new Error('Embedding cancelled');
     const vector = await this.embeddingProvider.embed(note.content);
+    if (!Array.isArray(vector) || vector.length !== this.embeddingProvider.getDimensions() ||
+        !vector.every(Number.isFinite)) {
+      throw new Error('Invalid embedding response');
+    }
 
     // NoteEmbedding 엔티티 생성
     const embedding = createNoteEmbedding({
@@ -80,7 +80,7 @@ export class EmbedNoteUseCase {
     return {
       embedding,
       wasUpdated: true,
-      reason: existingHash ? 'stale' : 'new',
+      reason: existing ? 'stale' : 'new',
     };
   }
 

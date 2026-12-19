@@ -68,7 +68,14 @@ Connector     Architect       Detector
 | **Embed current note** | Generate embedding for active note |
 | **Embed all notes** | Embed all notes in vault (batch) |
 | **Update stale embeddings** | Re-embed only modified notes |
+| **Cancel current embedding batch** | Finish the current request and stop before starting another |
 | **Show embedding statistics** | Display embedding coverage stats |
+
+In Settings, use **Cancel** or close the progress dialog to stop. A request
+already sent may still complete. Run the same action again to resume. A batch
+checks each stored vector against its note and can recover saved vectors that
+were missing from the last index checkpoint. **Update Stale** checks content
+changes. **Embed All** also checks for a provider or model change.
 
 ## Consumer Plugins
 
@@ -121,6 +128,23 @@ npm run dev
 
 # Production build
 npm run build
+```
+
+### Offline regression tests
+
+Build first. These tests load the production bundle with a synthetic Obsidian
+host and intercept provider requests locally. The load probe samples a 5 ms
+timer in Node. Run each case in a fresh process. Set `BUNDLE` to a saved
+pre-change bundle to measure a baseline. The disk recovery test writes only
+to a temporary directory under `dist/`.
+
+```bash
+node --test tests/recovery.test.cjs
+node --expose-gc tests/load.cjs settings 3594 2558
+node --expose-gc tests/load.cjs auto 3594 2558
+node --expose-gc tests/load.cjs all 3594 2558 small
+node --expose-gc tests/load.cjs stale 3594 3594
+node tests/resume.cjs 3594 2558 260
 ```
 
 ## License

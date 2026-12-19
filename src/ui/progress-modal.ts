@@ -13,6 +13,10 @@ export interface ProgressUpdate {
 }
 
 export class ProgressModal extends Modal {
+  private readonly controller = new AbortController();
+  readonly signal = this.controller.signal;
+  private finished = false;
+  private lastPaint = -Infinity;
   private modalTitle: string;
   private progressEl: HTMLElement | null = null;
   private progressFillEl: HTMLElement | null = null;
@@ -37,14 +41,21 @@ export class ProgressModal extends Modal {
     this.progressEl = contentEl.createDiv({ cls: 'progress-section' });
     this.createProgressUI();
 
-    // Close button (initially disabled)
+    // Closing the modal also cancels its own batch.
     const buttonContainer = contentEl.createDiv({ cls: 'progress-buttons' });
     buttonContainer.style.marginTop = '20px';
     buttonContainer.style.textAlign = 'center';
 
-    this.closeBtn = buttonContainer.createEl('button', { text: 'Close' });
-    this.closeBtn.disabled = true;
-    this.closeBtn.addEventListener('click', () => this.close());
+    this.closeBtn = buttonContainer.createEl('button', { text: 'Cancel' });
+    this.closeBtn.addEventListener('click', () => {
+      if (this.finished) {
+        this.close();
+        return;
+      }
+      this.controller.abort();
+      if (this.closeBtn) this.closeBtn.disabled = true;
+      if (this.progressStatusEl) this.progressStatusEl.textContent = 'Stopping after the current note…';
+    });
   }
 
   private createProgressUI(): void {
@@ -86,6 +97,9 @@ export class ProgressModal extends Modal {
   }
 
   updateProgress(progress: ProgressUpdate): void {
+    const now = performance.now();
+    if (this.signal.aborted || (progress.current < progress.total && now - this.lastPaint < 80)) return;
+    this.lastPaint = now;
     if (this.progressFillEl) {
       this.progressFillEl.setCssStyles({ width: `${progress.percentage}%` });
     }
@@ -111,10 +125,7 @@ export class ProgressModal extends Modal {
     if (this.progressPercentEl) {
       this.progressPercentEl.textContent = '100%';
     }
-    if (this.closeBtn) {
-      this.closeBtn.disabled = false;
-      this.closeBtn.focus();
-    }
+    this.enableClose();
   }
 
   setError(message: string): void {
@@ -127,13 +138,20 @@ export class ProgressModal extends Modal {
         backgroundColor: 'var(--text-error)',
       });
     }
+    this.enableClose();
+  }
+
+  private enableClose(): void {
+    this.finished = true;
     if (this.closeBtn) {
+      this.closeBtn.textContent = 'Close';
       this.closeBtn.disabled = false;
       this.closeBtn.focus();
     }
   }
 
   onClose(): void {
+    this.controller.abort();
     this.contentEl.empty();
   }
 }

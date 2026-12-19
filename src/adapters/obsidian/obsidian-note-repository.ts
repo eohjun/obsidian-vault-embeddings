@@ -80,27 +80,11 @@ export class ObsidianNoteRepository implements INoteRepository {
   /**
    * 제외 폴더를 제외한 모든 노트 조회
    */
-  async findAllExcluding(excludedFolders: string[]): Promise<NoteContent[]> {
-    const files = this.app.vault.getMarkdownFiles();
-    const notes: NoteContent[] = [];
-    const normalizedExcluded = excludedFolders.map(f => normalizePath(f));
-
-    for (const file of files) {
-      const normalizedFilePath = normalizePath(file.path);
-      // 제외 폴더 체크
-      const isExcluded = normalizedExcluded.some(
-        (folder) => normalizedFilePath.startsWith(folder + '/') || normalizedFilePath === folder
-      );
-
-      if (!isExcluded) {
-        const note = await this.fileToNoteContent(file);
-        if (note) {
-          notes.push(note);
-        }
-      }
-    }
-
-    return notes;
+  listPaths(excludedFolders: string[], paths?: string[]): string[] {
+    const excluded = excludedFolders.map(folder => normalizePath(folder));
+    return (paths ?? this.app.vault.getMarkdownFiles().map(file => file.path))
+      .map(path => normalizePath(path))
+      .filter(path => !excluded.some(folder => path === folder || path.startsWith(folder + '/')));
   }
 
   /**
@@ -127,8 +111,9 @@ export class ObsidianNoteRepository implements INoteRepository {
 
   private async fileToNoteContent(file: TFile): Promise<NoteContent | null> {
     try {
-      const content = await this.app.vault.cachedRead(file);
       const normalizedPath = normalizePath(file.path);
+      const content = await this.app.vault.cachedRead(file);
+      if (normalizedPath !== normalizePath(file.path)) return null;
 
       return {
         noteId: this.generateNoteId(file.path),

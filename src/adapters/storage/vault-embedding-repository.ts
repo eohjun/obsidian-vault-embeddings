@@ -29,7 +29,9 @@ const DEFAULT_CONFIG: VaultEmbeddingRepositoryConfig = {
 };
 
 export class VaultEmbeddingRepository implements IEmbeddingRepository {
+  private dirty = false;
   private config: VaultEmbeddingRepositoryConfig;
+  private indexLoad: Promise<EmbeddingIndex> | null = null;
   private indexCache: EmbeddingIndex | null = null;
 
   constructor(
@@ -66,7 +68,6 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     const content = JSON.stringify(serialized, null, 2);
 
     await this.writeFile(filePath, content);
-    this.invalidateIndexCache();
   }
 
   /**
@@ -83,7 +84,7 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
   /**
    * ID로 임베딩 조회
    */
-  async findById(noteId: string): Promise<NoteEmbedding | null> {
+  async findById(noteId: string, strict = false): Promise<NoteEmbedding | null> {
     const filePath = this.getEmbeddingPath(noteId);
 
     if (!await this.fileExists(filePath)) {
@@ -93,8 +94,17 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     try {
       const content = await this.readFile(filePath);
       const data = JSON.parse(content);
-      return deserializeNoteEmbedding(data);
-    } catch {
+      const embedding = deserializeNoteEmbedding(data);
+      if (strict && (embedding.noteId !== noteId || !embedding.notePath ||
+          !Number.isFinite(embedding.updatedAt.getTime()) || !embedding.contentHash ||
+          !embedding.model || !embedding.provider ||
+          !Array.isArray(embedding.vector) || !embedding.vector.length ||
+          embedding.vector.length !== embedding.dimensions || !embedding.vector.every(Number.isFinite))) {
+        throw new Error('Invalid stored embedding');
+      }
+      return embedding;
+    } catch (error) {
+      if (strict) throw error;
       return null;
     }
   }
@@ -136,8 +146,13 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
    */
   async delete(noteId: string): Promise<void> {
     const filePath = this.getEmbeddingPath(noteId);
+    const index = await this.getIndex();
     await this.deleteFile(filePath);
-    this.invalidateIndexCache();
+    if (index.notes[noteId]) {
+      delete index.notes[noteId];
+      this.dirty = true;
+      await this.flushIndex();
+    }
   }
 
   /**
@@ -156,97 +171,78 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     return index.notes[noteId]?.contentHash || null;
   }
 
-  /**
-   * 인덱스 업데이트
-   */
-  async updateIndex(): Promise<void> {
-    const embeddingsPath = normalizePath(`${this.config.storagePath}/${this.config.embeddingsFolder}`);
-    const folder = this.app.vault.getAbstractFileByPath(embeddingsPath);
-
-    if (!(folder instanceof TFolder)) {
-      await this.saveIndex(this.createEmptyIndex());
-      return;
-    }
-
-    const notes: EmbeddingIndex['notes'] = {};
-    let model = '';
-    let dimensions = 0;
-
-    for (const file of folder.children) {
-      if (file instanceof TFile && file.extension === 'json') {
-        try {
-          const content = await this.app.vault.read(file);
-          const embedding = deserializeNoteEmbedding(JSON.parse(content));
-
-          notes[embedding.noteId] = {
-            path: embedding.notePath,
-            contentHash: embedding.contentHash,
-            updatedAt: embedding.updatedAt.toISOString(),
-          };
-
-          if (!model) model = embedding.model;
-          if (!dimensions) dimensions = embedding.dimensions;
-        } catch {
-          // 파싱 실패한 파일 무시
-        }
-      }
-    }
-
-    const index: EmbeddingIndex = {
-      version: INDEX_VERSION,
-      totalNotes: Object.keys(notes).length,
-      lastUpdated: new Date().toISOString(),
-      model,
-      dimensions,
-      notes,
-    };
-
-    await this.saveIndex(index);
-  }
-
-  /**
-   * 단일 항목 인덱스 증분 업데이트 (O(1))
-   */
-  async updateIndexEntry(embedding: NoteEmbedding): Promise<void> {
+  async stageIndexEntry(embedding: NoteEmbedding): Promise<boolean> {
     const index = await this.getIndex();
+    const previous = index.notes[embedding.noteId];
+    const updatedAt = embedding.updatedAt.toISOString();
+    if (previous?.path === embedding.notePath && previous.contentHash === embedding.contentHash &&
+        previous.updatedAt === updatedAt) return false;
+
     index.notes[embedding.noteId] = {
       path: embedding.notePath,
       contentHash: embedding.contentHash,
-      updatedAt: embedding.updatedAt.toISOString(),
+      updatedAt,
     };
-    index.totalNotes = Object.keys(index.notes).length;
-    index.lastUpdated = new Date().toISOString();
+    if (!previous) index.totalNotes++;
     if (!index.model) index.model = embedding.model;
     if (!index.dimensions) index.dimensions = embedding.dimensions;
-    await this.saveIndex(index);
+    this.dirty = true;
+    return true;
   }
 
-  /**
-   * 인덱스 조회
-   */
-  async getIndex(): Promise<EmbeddingIndex> {
-    if (this.indexCache) {
-      return this.indexCache;
+  async setIndexModel(model: string, dimensions: number): Promise<void> {
+    const index = await this.getIndex();
+    if (index.model === model && index.dimensions === dimensions) return;
+    index.model = model;
+    index.dimensions = dimensions;
+    this.dirty = true;
+  }
+
+  async flushIndex(): Promise<void> {
+    if (!this.dirty) return;
+    const index = await this.getIndex();
+    index.totalNotes = Object.keys(index.notes).length;
+    if (!index.totalNotes) {
+      index.model = '';
+      index.dimensions = 0;
     }
-
-    const indexPath = this.getIndexPath();
-
-    if (!await this.fileExists(indexPath)) {
-      const emptyIndex = this.createEmptyIndex();
-      this.indexCache = emptyIndex;
-      return emptyIndex;
-    }
-
+    index.lastUpdated = new Date().toISOString();
     try {
-      const content = await this.readFile(indexPath);
-      const index = JSON.parse(content) as EmbeddingIndex;
-      this.indexCache = index;
-      return index;
-    } catch {
-      const emptyIndex = this.createEmptyIndex();
-      this.indexCache = emptyIndex;
-      return emptyIndex;
+      await this.saveIndex(index);
+    } catch (error) {
+      // A retry can recover already written vectors from their individual files.
+      this.indexCache = null;
+      this.dirty = false;
+      throw error;
     }
+  }
+
+  async reloadIndex(): Promise<EmbeddingIndex> {
+    this.indexCache = null;
+    return this.getIndex();
+  }
+
+  async getIndex(): Promise<EmbeddingIndex> {
+    if (this.indexCache) return this.indexCache;
+    // Settings, statistics and a batch may request the same snapshot together.
+    if (this.indexLoad) return this.indexLoad;
+    this.indexLoad = this.readIndex();
+    try {
+      return await this.indexLoad;
+    } finally {
+      this.indexLoad = null;
+    }
+  }
+
+  private async readIndex(): Promise<EmbeddingIndex> {
+    const content = await this.readFile(this.getIndexPath());
+    const index = JSON.parse(content) as EmbeddingIndex;
+    if (index.version !== INDEX_VERSION || !index.notes ||
+        typeof index.notes !== 'object' || Array.isArray(index.notes)) {
+      throw new Error('Invalid embedding index');
+    }
+    index.totalNotes = Object.keys(index.notes).length;
+    return this.indexCache ??= index;
   }
 
   /**
@@ -303,10 +299,7 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     const content = JSON.stringify(index, null, 2);
     await this.writeFile(indexPath, content);
     this.indexCache = index;
-  }
-
-  private invalidateIndexCache(): void {
-    this.indexCache = null;
+    this.dirty = false;
   }
 
   /**
@@ -368,11 +361,7 @@ export class VaultEmbeddingRepository implements IEmbeddingRepository {
     }
 
     // 인덱스에 없어도 실제 파일 시스템에 있을 수 있음 (Git 동기화)
-    try {
-      return await this.app.vault.adapter.exists(path);
-    } catch {
-      return false;
-    }
+    return this.app.vault.adapter.exists(path);
   }
 
   private async readFile(path: string): Promise<string> {

@@ -4,6 +4,7 @@
  */
 
 import { requestUrl } from 'obsidian';
+import { requestEmbedding } from './request-embedding';
 import type { IEmbeddingProvider } from '../../core/domain';
 
 const VOYAGEAI_API_URL = 'https://api.voyageai.com/v1/embeddings';
@@ -133,30 +134,18 @@ export class VoyageAIEmbeddingProvider implements IEmbeddingProvider {
       return cleaned.length > 0 ? cleaned : ' ';
     });
 
-    try {
-      const response = await requestUrl({
-        url: VOYAGEAI_API_URL,
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: this.model,
-          input: cleanedTexts,
-        }),
-      });
-
-      if (response.status !== 200) {
-        throw new Error(`Voyage AI API error: ${response.status}`);
-      }
-
-      return response.json as VoyageAIEmbeddingResponse;
-    } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Voyage AI embedding failed: ${error.message}`);
-      }
-      throw error;
-    }
+    return requestEmbedding<VoyageAIEmbeddingResponse>({
+      url: VOYAGEAI_API_URL,
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: this.model,
+        input: cleanedTexts,
+        truncation: false,
+      }),
+    });
   }
 }

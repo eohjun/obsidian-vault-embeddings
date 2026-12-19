@@ -14,7 +14,7 @@ export {
 } from './entities/note-embedding';
 
 // Interfaces
-export type { IEmbeddingProvider } from './interfaces/embedding-provider.interface';
+export { EmbeddingRequestError, type IEmbeddingProvider } from './interfaces/embedding-provider.interface';
 export type {
   IEmbeddingRepository,
   EmbeddingIndex,

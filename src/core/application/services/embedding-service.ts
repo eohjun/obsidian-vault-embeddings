@@ -11,6 +11,7 @@ import type {
   SearchResult,
   SearchOptions,
 } from '../../domain';
+import { EmbeddingRequestError } from '../../domain';
 import { EmbedNoteUseCase, type EmbedNoteResult } from '../use-cases/embed-note';
 import { SearchSimilarUseCase } from '../use-cases/search-similar';
 
@@ -96,6 +97,7 @@ export class EmbeddingService {
     const currentDimensions = this.embeddingProvider.getDimensions();
     const confirmed = new Set<string>();
     let pending = 0;
+    const inputErrors = new Set<number>();
     let lastYield = performance.now();
     try {
       for (const path of paths) {
@@ -122,7 +124,10 @@ export class EmbeddingService {
           progress.completed++;
         } catch (error) {
           if (signal.aborted) break;
-          console.error('Failed to embed note:', error);
+          if (error instanceof EmbeddingRequestError) {
+            if (!error.inputSpecific) throw error;
+            if (error.status) inputErrors.add(error.status);
+          }
           progress.failed++;
         }
         if (pending >= 128) {
@@ -135,6 +140,10 @@ export class EmbeddingService {
         await this.embeddingRepository.setIndexModel(currentModel, currentDimensions);
       }
     } finally {
+      if (progress.failed) {
+        const statuses = inputErrors.size ? ` (input HTTP errors: ${[...inputErrors].join(', ')})` : '';
+        console.error(`Vault Embeddings: ${progress.failed} notes failed${statuses}`);
+      }
       await this.embeddingRepository.flushIndex();
     }
     if (signal.aborted) throw new Error('Embedding cancelled');

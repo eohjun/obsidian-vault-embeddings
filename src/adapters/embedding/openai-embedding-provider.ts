@@ -4,6 +4,7 @@
  */
 
 import { requestUrl } from 'obsidian';
+import { requestEmbedding } from './request-embedding';
 import type { IEmbeddingProvider } from '../../core/domain';
 
 const OPENAI_API_URL = 'https://api.openai.com/v1/embeddings';
@@ -135,30 +136,17 @@ export class OpenAIEmbeddingProvider implements IEmbeddingProvider {
       return cleaned.length > 0 ? cleaned : ' '; // 빈 문자열 방지
     });
 
-    try {
-      const response = await requestUrl({
-        url: OPENAI_API_URL,
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: this.model,
-          input: cleanedTexts,
-        }),
-      });
-
-      if (response.status !== 200) {
-        throw new Error(`OpenAI API error: ${response.status}`);
-      }
-
-      return response.json as OpenAIEmbeddingResponse;
-    } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`OpenAI embedding failed: ${error.message}`);
-      }
-      throw error;
-    }
+    return requestEmbedding<OpenAIEmbeddingResponse>({
+      url: OPENAI_API_URL,
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: this.model,
+        input: cleanedTexts,
+      }),
+    });
   }
 }

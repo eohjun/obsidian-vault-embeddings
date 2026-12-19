@@ -45,3 +45,13 @@ export interface IEmbeddingProvider {
    */
   testApiKey(apiKey: string): Promise<boolean>;
 }
+
+export class EmbeddingRequestError extends Error {
+  constructor(readonly status?: number) {
+    super(status ? `Embedding provider returned HTTP ${status}` : 'Embedding provider network error');
+  }
+
+  get inputSpecific(): boolean {
+    return this.status === 400 || this.status === 413 || this.status === 422;
+  }
+}

@@ -4,6 +4,7 @@
  */
 
 import { requestUrl } from 'obsidian';
+import { requestEmbedding } from './request-embedding';
 import type { IEmbeddingProvider } from '../../core/domain';
 
 const GOOGLE_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -45,6 +46,7 @@ export class GoogleEmbeddingProvider implements IEmbeddingProvider {
       `${GOOGLE_API_BASE}/${this.model}:embedContent`,
       {
         content: { parts: [{ text: cleaned }] },
+        embedContentConfig: { autoTruncate: false },
       }
     );
 
@@ -68,6 +70,7 @@ export class GoogleEmbeddingProvider implements IEmbeddingProvider {
       const requests = cleanedBatch.map((text) => ({
         model: `models/${this.model}`,
         content: { parts: [{ text }] },
+        embedContentConfig: { autoTruncate: false },
       }));
 
       const response = await this.callGoogle<GoogleBatchEmbedResponse>(
@@ -149,27 +152,14 @@ export class GoogleEmbeddingProvider implements IEmbeddingProvider {
       throw new Error('Google API key not configured');
     }
 
-    try {
-      const response = await requestUrl({
-        url,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': this.apiKey,
-        },
-        body: JSON.stringify(body),
-      });
-
-      if (response.status !== 200) {
-        throw new Error(`Google API error: ${response.status}`);
-      }
-
-      return response.json as T;
-    } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Google embedding failed: ${error.message}`);
-      }
-      throw error;
-    }
+    return requestEmbedding<T>({
+      url,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey,
+      },
+      body: JSON.stringify(body),
+    });
   }
 }

@@ -77,6 +77,11 @@ checks each stored vector against its note and can recover saved vectors that
 were missing from the last index checkpoint. **Update Stale** checks content
 changes. **Embed All** also checks for a provider or model change.
 
+A note is sent in a single request. Oversized input can exceed the model's
+token limit. A rejected input counts as a failure and leaves the previous
+vector intact. Network, authentication, rate-limit and server errors stop
+the batch after saving progress. There are no automatic request retries.
+
 ## Consumer Plugins
 
 The following plugins use Vault Embeddings:
@@ -139,7 +144,7 @@ pre-change bundle to measure a baseline. The disk recovery test writes only
 to a temporary directory under `dist/`.
 
 ```bash
-node --test tests/recovery.test.cjs
+node --test tests/*.test.cjs
 node --expose-gc tests/load.cjs settings 3594 2558
 node --expose-gc tests/load.cjs auto 3594 2558
 node --expose-gc tests/load.cjs all 3594 2558 small

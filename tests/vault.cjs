@@ -178,6 +178,7 @@ function fixture(count, seed, small = false) {
       return host;
     }, {log() {}, error(...args) { hooks.error?.(...args); }});
     const plugin = new mod.exports.default();
+    if (hooks.loadData) plugin.loadData = hooks.loadData;
     plugin.app = {vault, workspace: {onLayoutReady: fn => hooks.layout ? hooks.layout(fn) : fn(), getActiveFile: () => notes[0]}};
     await plugin.onload();
     assert.ok(plugin.isConfigured());

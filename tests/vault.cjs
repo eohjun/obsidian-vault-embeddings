@@ -143,7 +143,18 @@ function fixture(count, seed, small = false) {
   class Setting {
     setName(name) { this.name = name; return this; }
     setDesc() { return this; }
-    addText() { return this; }
+    addText(fn) {
+      if (this.name === 'Excluded Folders') {
+        const inputEl = hooks.exclusions = new Element();
+        fn({
+          inputEl,
+          setPlaceholder() { return this; },
+          setValue(value) { inputEl.value = value; return this; },
+          onChange(handler) { inputEl.input = () => handler(inputEl.value); return this; },
+        });
+      }
+      return this;
+    }
     addDropdown(fn) {
       if (this.name === 'Included Folder') {
         hooks.folders = [];

@@ -162,19 +162,20 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Excluded Folders')
-      .setDesc('Folders to exclude from embedding (comma-separated)')
-      .addText((text) =>
-        text
-          .setPlaceholder('06_Meta, Templates')
-          .setValue(this.plugin.settings.excludedFolders.join(', '))
-          .onChange(async (value) => {
-            this.plugin.settings.excludedFolders = value
-              .split(',')
-              .map((f) => f.trim())
-              .filter((f) => f.length > 0);
+      .setDesc('Comma-separated folders. Leave the field to apply changes.')
+      .addText(text => {
+        text.setPlaceholder('06_Meta, Templates').setValue(this.plugin.settings.excludedFolders.join(', '));
+        // A partial path can temporarily include or exclude an entire subtree.
+        text.inputEl.addEventListener('change', async () => {
+          this.plugin.settings.excludedFolders = text.inputEl.value
+            .split(',').map(folder => folder.trim()).filter(Boolean);
+          try {
             await this.plugin.saveSettings();
-          })
-      );
+          } catch {
+            new Notice('Could not save exclusions. Check storage and save settings again.');
+          }
+        });
+      });
 
     // Auto Embedding Section
     containerEl.createEl('h3', { text: 'Auto Embedding' });

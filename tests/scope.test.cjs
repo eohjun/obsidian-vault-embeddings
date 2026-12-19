@@ -296,3 +296,180 @@ test('narrowing scope cannot overwrite a retained vector when an old request fin
   assert.equal(v.data.get(location(note.path)), old);
   assert.equal(v.stats.indexWrites + v.stats.vectorWrites, 0);
 });
+
+test('pending and failed edits survive an intermediate parent exclusion just like a direct edit', async () => {
+  for (const intermediate of [false, true]) {
+    const v = sample(2);
+    v.hooks.loadData = async () => ({...config, includeFolder: wiki, excludedFolders: []});
+    const plugin = await v.load();
+    plugin.saveData = async () => {};
+    const [, privateNote, failed, pending] = v.notes;
+    const request = v.host.requestUrl;
+    for (const [file, status] of [[failed, 413], [pending, 429]]) {
+      v.host.requestUrl = async () => ({status});
+      v.events.modify(file);
+      await plugin.processAutoEmbedQueue();
+    }
+    assert.ok(plugin.failedAutoEmbedFiles.has(failed.path));
+    assert.ok(plugin.pendingAutoEmbedFiles.has(pending.path));
+    assert.equal(plugin.autoPaused, true);
+    v.events.modify(privateNote);
+    v.host.requestUrl = request;
+    const reads = [], sent = [];
+    v.hooks.cachedRead = f => reads.push(f.path);
+    v.hooks.request = text => sent.push(text);
+    if (intermediate) {
+      plugin.settings.excludedFolders = [wiki];
+      await plugin.saveSettings();
+    }
+    plugin.settings.excludedFolders = [wiki + '/Private'];
+    await plugin.saveSettings();
+    await plugin.processAutoEmbedQueue();
+    assert.deepEqual(reads, []);
+    await plugin.commands['resume-auto-embedding']();
+    await plugin.commands['resume-auto-embedding']();
+    assert.deepEqual(sent.sort(), [pending.override, failed.override].sort());
+    assert.deepEqual(reads.sort(), [pending.path, failed.path].sort());
+  }
+});
+
+test('an interrupted automatic batch rechecks scope when resumed after editing exclusions', async () => {
+  const v = sample(2);
+  const plugin = await v.load();
+  plugin.saveData = async () => {};
+  const [first, second] = v.notes.slice(2);
+  v.events.modify(first);
+  v.events.modify(second);
+  let saving;
+  v.hooks.cachedRead = () => {
+    plugin.settings.excludedFolders = [wiki];
+    saving = plugin.saveSettings();
+  };
+  await plugin.processAutoEmbedQueue();
+  await saving;
+  delete v.hooks.cachedRead;
+  plugin.settings.excludedFolders = [wiki + '/Sub'];
+  await plugin.saveSettings();
+  assert.equal(v.stats.requests, 0);
+  await plugin.commands['resume-auto-embedding']();
+  assert.equal(v.stats.requests, 1);
+  assert.ok(v.data.has(location(first.path)));
+  assert.ok(!v.data.has(location(second.path)));
+});
+
+test('deferred deletes survive an interrupted save and never touch a finally excluded path', async () => {
+  const v = await seeded(2);
+  const plugin = await v.load();
+  const [allowed, excluded] = v.notes.slice(2);
+  plugin.saveData = async () => {
+    for (const file of [allowed, excluded]) {
+      v.files.delete(file.path);
+      await v.events.delete(file);
+    }
+    throw Error('save interrupted');
+  };
+  await assert.rejects(plugin.saveSettings(), /save interrupted/);
+  plugin.saveData = async () => {};
+  const checks = [], reads = [];
+  const exists = plugin.app.vault.adapter.exists;
+  plugin.app.vault.adapter.exists = path => { checks.push(path); return exists(path); };
+  v.hooks.read = path => { if (path !== index) reads.push(path); };
+  plugin.settings.excludedFolders = [wiki];
+  await plugin.saveSettings();
+  assert.deepEqual(reads, []);
+  plugin.settings.excludedFolders = [wiki + '/Sub', ...excludedFolders];
+  await plugin.saveSettings();
+  assert.deepEqual(reads, [location(allowed.path)]);
+  assert.ok(!checks.includes(excluded.path));
+  assert.ok(v.data.has(location(excluded.path)));
+  assert.ok(!v.data.has(location(allowed.path)));
+  assert.equal(v.stats.requests, 0);
+});
+
+test('the exclusions field commits once and ignores partial input', async () => {
+  const v = sample(1);
+  const plugin = await v.load();
+  const saves = [];
+  plugin.saveData = async snapshot => saves.push(snapshot.excludedFolders);
+  plugin.tab.display();
+  const input = v.hooks.exclusions;
+  for (const text of ['', wiki, wiki + '/Priv', '01_Wiki/Private, 01_Wiki/Drafts']) {
+    input.value = text;
+    await input.input?.();
+    assert.equal(plugin.isPathAllowed(secret), false);
+    assert.equal(plugin.isPathAllowed(v.notes[2].path), true);
+    assert.equal(saves.length, 0);
+  }
+  await input.change();
+  assert.deepEqual(saves, [['01_Wiki/Private', '01_Wiki/Drafts']]);
+  assert.equal(v.stats.requests, 0);
+});
+
+test('a deferred deletion cannot migrate stores and survives a failed switch', async () => {
+  for (const fail of [false, true]) {
+    const v = await seeded(1);
+    const plugin = await v.load();
+    const file = v.notes[2];
+    const old = location(file.path);
+    const next = old.replace('09_Embedded', 'other-store');
+    const saved = v.data.get(old);
+    for (const dir of ['other-store', 'other-store/embeddings']) v.files.set(dir, new v.host.TFolder());
+    v.put(next, saved);
+    v.put('other-store/index.json', v.data.get(index));
+    plugin.saveData = async () => {
+      v.files.delete(file.path);
+      await v.events.delete(file);
+      throw Error('interrupted');
+    };
+    await assert.rejects(plugin.saveSettings(), /interrupted/);
+    plugin.settings.storagePath = 'other-store';
+    plugin.saveData = async () => { if (fail) throw Error('switch failed'); };
+    if (fail) await assert.rejects(plugin.saveSettings(), /switch failed/);
+    else await plugin.saveSettings();
+    assert.equal(v.stats.vectorReads, 0);
+    plugin.saveData = async () => {};
+    plugin.settings.storagePath = '09_Embedded';
+    await plugin.saveSettings();
+    assert.equal(v.data.get(next), saved);
+    assert.equal(v.data.has(old), !fail);
+    assert.equal(v.stats.requests, 0);
+  }
+});
+
+test('a save interrupting a deletion already reading its vector defers the same-store cleanup', async () => {
+  const v = await seeded(1);
+  const plugin = await v.load();
+  const file = v.notes[2];
+  v.files.delete(file.path);
+  plugin.saveData = async () => {};
+  let saving;
+  v.hooks.read = path => {
+    if (path !== location(file.path) || saving) return;
+    plugin.settings.excludedFolders = [wiki];
+    saving = plugin.saveSettings();
+  };
+  await v.events.delete(file);
+  await saving;
+  assert.equal(v.stats.vectorReads, 1);
+  assert.ok(v.data.has(location(file.path)));
+  plugin.settings.excludedFolders = excludedFolders;
+  await plugin.saveSettings();
+  assert.ok(!v.data.has(location(file.path)));
+  assert.equal(v.stats.requests, 0);
+});
+
+test('an excluded pending path alone does not pause subsequent allowed edits', async () => {
+  const v = sample(2);
+  const plugin = await v.load();
+  plugin.saveData = async () => {};
+  const [allowed, excluded] = v.notes.slice(2);
+  v.events.modify(excluded);
+  plugin.settings.excludedFolders = [...excludedFolders, wiki + '/Sub'];
+  await plugin.saveSettings();
+  v.events.modify(allowed);
+  await plugin.processAutoEmbedQueue();
+  assert.equal(v.stats.requests, 1);
+  assert.equal(v.stats.reads, 1);
+  assert.ok(v.data.has(location(allowed.path)));
+  assert.ok(!v.data.has(location(excluded.path)));
+});

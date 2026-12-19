@@ -164,19 +164,12 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     const revision = ++this.settingsRevision;
     const snapshot = { ...this.settings, excludedFolders: [...this.settings.excludedFolders] };
     this.batch?.abort();
-    for (const queue of [this.pendingAutoEmbedFiles, this.failedAutoEmbedFiles, this.deferredDeletes]) {
-      for (const path of queue) if (!this.isPathAllowed(path)) queue.delete(path);
-    }
     this.processAutoEmbedDebounced = null;
     this.embeddingService = null;
     this.embeddingProvider = null;
     if (!getActiveApiKey(snapshot)?.trim()) {
       this.activeStorage = null;
       if (this.pendingAutoEmbedFiles.size) this.pauseAutoEmbed();
-    }
-    if (this.deferredDeletes.size && this.activeStorage !== snapshot.storagePath) {
-      this.deferredDeletes.clear();
-      new Notice('Storage changed. Old vectors were retained. Verify stored vectors.');
     }
 
     // Persist snapshots in order. Only the newest save may publish services.
@@ -242,12 +235,15 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       const notes = new ObsidianNoteRepository(this.app, path =>
         revision === this.settingsRevision && !this.unloaded && this.isPathAllowed(path));
       const service = new EmbeddingService(provider, repository, notes);
+      // Retire old deletions only after a successful storage switch.
+      if (this.deferredDeletes.size && this.activeStorage !== this.settings.storagePath) {
+        this.deferredDeletes.clear();
+        new Notice('Storage changed. Old vectors were retained. Verify stored vectors.');
+      }
       for (const path of this.deferredDeletes) {
+        // An intermediate exclusion must neither delete the vector nor consume the event.
+        if (!notes.allows(path)) continue;
         try {
-          if (!notes.allows(path)) {
-            this.deferredDeletes.delete(path);
-            continue;
-          }
           // Sync or recreation can make a deferred delete obsolete.
           const exists = await this.app.vault.adapter.exists(path);
           if (this.unloaded || revision !== this.settingsRevision) return;
@@ -257,8 +253,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         } catch {
           new Notice('Could not remove an old vector. Verify stored vectors.');
         }
-        this.deferredDeletes.delete(path);
         if (this.unloaded || revision !== this.settingsRevision) return;
+        this.deferredDeletes.delete(path);
       }
       this.embeddingProvider = provider;
       this.embeddingRepository = repository;
@@ -283,7 +279,8 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private setupAutoEmbed(): void {
     const target = JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath,
       this.settings.includeFolder, this.settings.excludedFolders]);
-    if (this.pendingAutoEmbedFiles.size && (!this.settings.autoEmbed || (this.autoTarget && this.autoTarget !== target))) {
+    const pending = [...this.pendingAutoEmbedFiles].some(path => this.isPathAllowed(path));
+    if (pending && (!this.settings.autoEmbed || (this.autoTarget && this.autoTarget !== target))) {
       this.pauseAutoEmbed();
     }
     this.autoTarget = target;
@@ -293,7 +290,7 @@ export default class VaultEmbeddingsPlugin extends Plugin {
         this.settings.autoEmbedDelay,
         false
       );
-      if (!this.autoPaused && this.pendingAutoEmbedFiles.size) this.processAutoEmbedDebounced();
+      if (!this.autoPaused && pending) this.processAutoEmbedDebounced();
     }
   }
 
@@ -314,13 +311,17 @@ export default class VaultEmbeddingsPlugin extends Plugin {
   private async processAutoEmbedQueue(resume = false): Promise<void> {
     if (this.autoPaused || !this.embeddingService || !this.noteRepository) return;
     if (this.batch || !this.processAutoEmbedDebounced || !this.pendingAutoEmbedFiles.size) return;
-    const paths = [...this.pendingAutoEmbedFiles].filter(this.noteRepository.allows);
+    const notes = this.noteRepository;
+    const paths = [...this.pendingAutoEmbedFiles].filter(path => notes.hasFile(path));
     if (paths.length > AUTO_BATCH_LIMIT && (!resume ||
         !confirm(`Resume ${paths.length} pending notes? Up to ${paths.length} embedding requests may be sent.`))) {
       this.pauseAutoEmbed();
       return;
     }
-    this.pendingAutoEmbedFiles.clear();
+    // Only an explicit resume discards excluded entries. An old debounce may
+    // still fire while a newer settings snapshot temporarily excludes them.
+    if (resume) this.pendingAutoEmbedFiles.clear();
+    else for (const path of paths) this.pendingAutoEmbedFiles.delete(path);
     if (!paths.length) return;
     try {
       const result = await this.runBatch('all', undefined, undefined, paths);
@@ -329,10 +330,9 @@ export default class VaultEmbeddingsPlugin extends Plugin {
       }
     } catch {
       if (this.unloaded) return;
-      // A checkpoint may have failed. Reconcile saved vectors on explicit resume.
-      for (const path of paths) {
-        if (this.isPathAllowed(path) && this.app.vault.getAbstractFileByPath(path) instanceof TFile) this.pendingAutoEmbedFiles.add(path);
-      }
+      // The batch may have been interrupted by an intermediate settings save.
+      // Resume checks scope and existence before touching any note or vector.
+      for (const path of paths) this.pendingAutoEmbedFiles.add(path);
       this.pauseAutoEmbed();
     }
   }
@@ -447,8 +447,9 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     if (this.embeddingService && this.noteRepository) {
       try {
         const id = this.noteRepository.generateNoteId(path);
+        const previous = this.embeddingService;
         await this.write(service => service.deleteEmbedding(id, path));
-        return;
+        if (previous === this.embeddingService) return;
       } catch {
         // A settings save may have invalidated the writer before it started.
         if (this.embeddingService) {

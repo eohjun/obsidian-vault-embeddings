@@ -4,24 +4,27 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { decode, evaluate, maxRequests, models, plan, usage, validate } from './evaluate.mjs';
 import { notes, questions } from './sample.mjs';
+import { evaluateLong, longModels, longPlan } from './long.mjs';
+import { probes } from './long-sample.mjs';
 
 function options(args) {
   let parsed;
   try {
     parsed = parseArgs({args, options: {
-      model: {type: 'string'}, limit: {type: 'string'},
+      long: {type: 'boolean'}, model: {type: 'string'}, limit: {type: 'string'},
       send: {type: 'boolean'}, compare: {type: 'boolean'}, pilot: {type: 'boolean'},
     }, tokens: true});
   } catch {
     throw Error('Invalid arguments. See README.md.');
   }
-  const {model, send, compare, limit, pilot} = parsed.values;
+  const {model, send, compare, limit, pilot, long} = parsed.values;
   if (parsed.tokens.length !== Object.keys(parsed.values).length ||
-      (compare && args.length !== 1) || (!compare && !models.includes(model)) ||
+      (compare && args.length !== (long ? 2 : 1)) ||
+      (!compare && !(long ? longModels : models).includes(model)) ||
       (send && !limit) || (limit !== undefined && (!/^[1-9]\d*$/.test(limit) || Number(limit) > maxRequests))) {
-    throw Error('Use --compare or --model MODEL [--pilot] [--limit 1..20] [--send].');
+    throw Error('Use --compare or --model MODEL [--pilot] [--limit 1..20] [--send]. Add --long for the journal.');
   }
-  return {model, compare, send, pilot, limit: Number(limit ?? maxRequests)};
+  return {model, compare, send, pilot, long, limit: Number(limit ?? maxRequests)};
 }
 
 function inspect(spec, root) {
@@ -76,29 +79,36 @@ function size(jobs) {
 
 // Tests supply an isolated cache, environment and transport.
 export async function run(args, {root, env, transport, log, stopped}) {
-  const {model, compare, send, pilot, limit} = options(args);
+  const {model, compare, send, pilot, long, limit} = options(args);
+  const makePlan = long ? longPlan : plan;
+  const score = long ? evaluateLong : evaluate;
+  if (long) root = join(root, 'long');
   if (compare) {
-    const results = models.map(name => {
-      const spec = plan(name);
+    const results = [];
+    for (const name of long ? longModels : models) {
+      const spec = await makePlan(name);
       const {vectors, missing} = inspect(spec, root);
-      return missing.length ? {model: name, missing: missing.map(j => j.id)} : evaluate(spec, vectors);
-    });
-    log({notes: notes.map(({id, title}) => ({id, title})), questions, results});
+      results.push(missing.length ? {model: name, missing: missing.map(j => j.id)} : score(spec, vectors));
+    }
+    log(long ? {task: 'paragraph', questions: probes, results}
+      : {notes: notes.map(({id, title}) => ({id, title})), questions, results});
     return;
   }
-  const spec = plan(model);
+  const spec = await makePlan(model);
   const {vectors, missing, dir} = inspect(spec, root);
   const pilotIds = spec.jobs.slice(0, 2).map(j => j.id);
-  const scope = pilot ? missing.filter(j => pilotIds.includes(j.id)) : missing;
+  const pilotOnly = pilot || (long && pilotIds.some(id => !vectors.has(id)));
+  const scope = pilotOnly ? missing.filter(j => pilotIds.includes(j.id)) : missing;
   const selected = scope.slice(0, limit);
   const pending = missing.find(j => existsSync(j.file + '.pending'));
-  log({mode: send ? 'send' : 'offline', scope: pilot ? 'pilot' : 'full', model, keyName: spec.keyName,
+  log({mode: send ? 'send' : 'offline', scope: pilotOnly ? 'pilot' : 'full',
+    ...(long && {task: 'paragraph', sourceBytes: spec.sourceBytes}), model, keyName: spec.keyName,
     dimensions: spec.dimensions, total: size(spec.jobs), cached: usage([...vectors.keys()], vectors),
     remaining: size(missing), planned: size(selected), ids: selected.map(j => j.id),
     pilotUsage: pilotIds.filter(id => vectors.has(id)).map(id => ({id, tokens: vectors.get(id).tokens})),
     unresolved: pending?.file && pending.file + '.pending'});
   if (!send) {
-    if (!missing.length) log(evaluate(spec, vectors));
+    if (!missing.length) log(score(spec, vectors));
     return;
   }
   if (pending) throw Error('Unresolved prior attempt. Check the pending file before proceeding.');
@@ -126,7 +136,7 @@ export async function run(args, {root, env, transport, log, stopped}) {
   }
   log({currentRun: usage(sent, vectors), remaining: spec.jobs.length - vectors.size,
     stopped: stopped(), cache: dir});
-  if (vectors.size === spec.jobs.length) log(evaluate(spec, vectors));
+  if (vectors.size === spec.jobs.length) log(score(spec, vectors));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

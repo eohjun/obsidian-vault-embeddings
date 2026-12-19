@@ -5,7 +5,7 @@ export const models = ['gemini-embedding-001', 'gemini-embedding-2', 'voyage-4-l
 export const maxRequests = 20;
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function plan(model) {
+export function requestPlan(model) {
   if (!models.includes(model)) throw Error('Choose exactly one supported model.');
   const voyage = model === 'voyage-4-large';
   const url = voyage ? 'https://api.voyageai.com/v1/embeddings'
@@ -31,6 +31,13 @@ export function plan(model) {
     return id;
   }
 
+  return {model, url, jobs, add, dimensions: voyage ? 1024 : 3072,
+    keyName: voyage ? 'VOYAGE_API_KEY' : 'GEMINI_API_KEY'};
+}
+
+export function plan(model) {
+  const {add, ...spec} = requestPlan(model);
+  const {jobs} = spec;
   // The pilot covers both roles, including one long document.
   const first = questions[0];
   add(first.id, 'query', first.text);
@@ -49,8 +56,7 @@ export function plan(model) {
   if (jobs.length > maxRequests || new Set(jobs.map(j => j.hash)).size !== jobs.length) {
     throw Error('Check sample size or duplicate inputs.');
   }
-  return {model, url, jobs, whole, split, dimensions: voyage ? 1024 : 3072,
-    keyName: voyage ? 'VOYAGE_API_KEY' : 'GEMINI_API_KEY'};
+  return {...spec, whole, split};
 }
 
 export function validate(record, dimensions) {

@@ -32,6 +32,7 @@ const seed = Number(existing);
   try {
     if (mode === 'settings') {
       plugin.tab.display();
+      v.hooks.review = ({accept}) => accept.click();
       await v.buttons['Embed All']();
     } else if (mode === 'auto') {
       for (const f of v.notes) v.events.modify(f);

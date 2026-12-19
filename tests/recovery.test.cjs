@@ -84,6 +84,7 @@ test('inline cancellation and leaving settings stop the batch, with no work afte
     const v = fixture(12, 0, true);
     const plugin = await v.load();
     plugin.tab.display();
+    v.hooks.review = ({accept}) => accept.click();
     let unloading;
     v.hooks.request = () => {
       if (action === 'button') v.hooks.button.click();

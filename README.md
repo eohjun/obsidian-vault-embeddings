@@ -87,9 +87,12 @@ embeds source notes. **Clear All** deletes only indexed vectors in scope.
 | **Cancel current embedding batch** | Finish the current request and stop before starting another |
 | **Show embedding statistics** | Display embedding coverage stats |
 
-In Settings, progress and results appear below the selected action. Use
-**Cancel** to stop and stay in the tab. Leaving the tab or closing Settings
-also cancels a batch started there. A request already sent may still complete.
+In Settings, confirmations, progress and results appear below the selected
+action, including in a separate Settings window. Review the scope and request
+estimate before choosing **Send**. **Clear All** requires a separate
+**Delete scoped embeddings** click. **Cancel** keeps the tab open.
+Changing settings or leaving the tab discards a pending confirmation.
+Leaving the tab also cancels an embedding batch started there. A request already sent may still complete.
 Run the same action again to resume. A batch checks each stored vector
 against its note and can recover saved vectors that
 were missing from the last index checkpoint. With an included folder, **Update

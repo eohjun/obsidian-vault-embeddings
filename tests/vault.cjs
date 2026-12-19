@@ -50,7 +50,9 @@ function fixture(count, seed, small = false) {
   const events = {};
   const stats = {lists: 0, reads: 0, bytes: 0, vectorReads: 0, indexReads: 0,
     vectorWrites: 0, indexWrites: 0, indexBytes: 0, requests: 0};
-  const hooks = {modalOpens: 0, focuses: 0};
+  const mainDocument = {defaultView: new EventTarget()};
+  const popout = {defaultView: new EventTarget()};
+  const hooks = {modalOpens: 0, focuses: 0, prompts: 0, mainDocument, popout};
   function put(path, text) {
     if (!files.has(path)) {
       const file = new TFile(path);
@@ -126,17 +128,27 @@ function fixture(count, seed, small = false) {
   const notices = [];
   const buttons = {};
   class Element {
+    constructor(ownerDocument = popout) { this.ownerDocument = ownerDocument; }
+    get isConnected() { return !this.removed; }
     style = {};
     scrollTop = 0;
     empty() { this.scrollTop = 0; this.emptied = (this.emptied ?? 0) + 1; }
     remove() { this.removed = true; }
     addClass() {}
     focus() { hooks.focuses++; }
-    createDiv() { return new Element(); }
+    createDiv() { return new Element(this.ownerDocument); }
     createEl(tag, opts) {
-      const child = new Element();
+      const child = new Element(this.ownerDocument);
       child.textContent = opts?.text;
-      if (tag === 'button') hooks.button = child;
+      if (tag === 'button') {
+        if (!hooks.modal) assert.equal(opts?.attr?.type, 'button');
+        if (opts.text === 'Cancel') hooks.button = child;
+        else {
+          hooks.prompts++;
+          const prompt = {accept: child, cancel: hooks.button, summary: hooks.status.textContent};
+          queueMicrotask(() => hooks.review?.(prompt));
+        }
+      }
       if (tag === 'progress') hooks.progress = child;
       if (opts?.attr?.role === 'status') hooks.status = child;
       return child;
@@ -200,10 +212,10 @@ function fixture(count, seed, small = false) {
   async function load() {
     const mod = {};
     const source = readFileSync(process.env.BUNDLE || 'main.js', 'utf8');
-    new Function('module', 'require', 'console', 'confirm', source)(mod, name => {
+    new Function('module', 'require', 'console', 'confirm', 'document', source)(mod, name => {
       assert.equal(name, 'obsidian');
       return host;
-    }, {log() {}, error(...args) { hooks.error?.(...args); }}, message => hooks.confirm?.(message) ?? true);
+    }, {log() {}, error(...args) { hooks.error?.(...args); }}, message => hooks.confirm?.(message) ?? true, mainDocument);
     const plugin = new mod.exports.default();
     if (hooks.loadData) plugin.loadData = hooks.loadData;
     plugin.app = {vault, workspace: {onLayoutReady: fn => hooks.layout ? hooks.layout(fn) : fn(), getActiveFile: () => notes[0]}};

@@ -33,6 +33,8 @@ import { VaultEmbeddingsSettingTab } from './settings/settings-tab';
 // A sync or import can replay many events after layout readiness.
 const AUTO_BATCH_LIMIT = 10;
 
+type BatchReview = (summary: string, requests: number, signal: AbortSignal) => Promise<boolean>;
+
 export default class VaultEmbeddingsPlugin extends Plugin {
   settings!: VaultEmbeddingsSettings;
 
@@ -273,12 +275,16 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     }
   }
 
+  private targetKey(): string {
+    return JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath,
+      this.settings.includeFolder, this.settings.excludedFolders]);
+  }
+
   /**
    * Auto-embed 설정
    */
   private setupAutoEmbed(): void {
-    const target = JSON.stringify([this.settings.provider, this.settings.model, this.settings.storagePath,
-      this.settings.includeFolder, this.settings.excludedFolders]);
+    const target = this.targetKey();
     const pending = [...this.pendingAutoEmbedFiles].some(path => this.isPathAllowed(path));
     if (pending && (!this.settings.autoEmbed || (this.autoTarget && this.autoTarget !== target))) {
       this.pauseAutoEmbed();
@@ -358,29 +364,63 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     onProgress?: ProgressCallback,
     signal?: AbortSignal,
     queuedPaths?: string[],
-    preview = false
+    preview: boolean | BatchReview = false
   ) {
     const notes = this.noteRepository;
     if (!notes || !this.embeddingService) throw new Error('Embedding service not initialized');
     // Preserve the legacy vault-wide stale command's model migration policy.
     const staleOnly = mode === 'stale' && this.settings.includeFolder === '';
-    return this.withBatch(signal, stop => this.write(async service => {
-      const plan = preview ? await service.inspect(stop, staleOnly) : undefined;
+    const target = this.targetKey();
+    return this.withBatch(signal, async stop => {
+      const plan = preview ? await this.write(service => service.inspect(stop, staleOnly)) : undefined;
       if (stop.aborted) throw new Error('Embedding cancelled');
       if (plan) {
         const summary = this.describe(plan.report);
-        if (plan.report.estimatedRequests && !confirm(summary + '\nContinue with these requests?')) {
-          throw new Error('Embedding cancelled');
+        const requests = plan.report.estimatedRequests;
+        if (typeof preview === 'function') {
+          // Do not hold the storage writer while the user considers the preview.
+          const accepted = await preview(summary, requests, stop);
+          if (!accepted || stop.aborted) throw new Error('Embedding cancelled');
+        } else if (requests) {
+          if (!confirm(summary + '\nContinue with these requests?')) throw new Error('Embedding cancelled');
+        } else {
+          new Notice(summary, 12000);
         }
-        if (!plan.report.estimatedRequests) new Notice(summary, 12000);
       }
-      return service.embedPaths(
-        plan?.targets ?? queuedPaths ?? await notes.listPaths(stop), staleOnly, stop, onProgress, plan,
-        queuedPaths ? path => {
-          if (this.isPathAllowed(path)) this.failedAutoEmbedFiles.add(path);
-        } : undefined
-      );
-    }));
+      return this.write(async service => {
+        if (stop.aborted || this.targetKey() !== target) throw new Error('Embedding cancelled');
+        return service.embedPaths(
+          plan?.targets ?? queuedPaths ?? await notes.listPaths(stop), staleOnly, stop, onProgress, plan,
+          queuedPaths ? path => {
+            if (this.isPathAllowed(path)) this.failedAutoEmbedFiles.add(path);
+          } : undefined
+        );
+      });
+    });
+  }
+
+  async runSettingsBatch(stale: boolean, progress: ProgressCallback, signal: AbortSignal, review: BatchReview) {
+    return this.runBatch(stale ? 'stale' : 'all', progress, signal, undefined, review);
+  }
+
+  async clearFromSettings(signal: AbortSignal, review: (summary: string, stop: AbortSignal) => Promise<boolean>) {
+    if (!this.embeddingService) throw new Error('Embedding service not initialized');
+    const target = this.targetKey();
+    const {includeFolder, excludedFolders, storagePath} = this.settings;
+    const message = [
+      'Delete all indexed embeddings in this scope? This cannot be undone.',
+      `Storage: ${storagePath}`,
+      `Scope: ${includeFolder || 'All folders'}`,
+      `Excluded: ${excludedFolders.join(', ') || 'None'}`,
+    ].join('\n');
+    return this.withBatch(signal, async stop => {
+      if (!await review(message, stop) || stop.aborted || this.targetKey() !== target) return false;
+      return this.write(async service => {
+        if (stop.aborted || this.targetKey() !== target) return false;
+        await service.clearAllEmbeddings();
+        return true;
+      });
+    });
   }
 
   private describe(report: Verification): string {
@@ -395,14 +435,18 @@ export default class VaultEmbeddingsPlugin extends Plugin {
     ].filter(Boolean).join('\n');
   }
 
-  async showVerification(): Promise<void> {
+  async verificationSummary(signal?: AbortSignal): Promise<string> {
     try {
-      new Notice(this.describe(await this.verifyStoredVectors()), 15000);
+      return this.describe(await this.verifyStoredVectors(signal));
     } catch (error) {
       const message = error instanceof Error ? error.message : '';
-      new Notice(message === 'Embedding cancelled' ? 'Verification cancelled.' :
-        this.batch ? 'Wait for the active embedding batch.' : 'Verification stopped. Check the storage index.');
+      return message === 'Embedding cancelled' ? 'Verification cancelled.' :
+        this.batch ? 'Wait for the active embedding batch.' : 'Verification stopped. Check the storage index.';
     }
+  }
+
+  async showVerification(): Promise<void> {
+    new Notice(await this.verificationSummary(), 15000);
   }
 
   /**

@@ -2,7 +2,7 @@
  * Settings Tab
  */
 
-import { App, PluginSettingTab, Setting, Notice, TFolder, type ButtonComponent } from 'obsidian';
+import { App, PluginSettingTab, Setting, TFolder, type ButtonComponent } from 'obsidian';
 import type VaultEmbeddingsPlugin from '../main';
 import type { ProgressCallback } from '../core/application';
 import {
@@ -11,6 +11,34 @@ import {
   getDefaultModel,
   type EmbeddingProviderType,
 } from '../adapters/embedding/provider-config';
+
+// Only an explicit click accepts. The first control is always Cancel.
+function ask(output: HTMLElement, signal: AbortSignal, label: string, destructive = false): Promise<boolean> {
+  if (signal.aborted || !output.isConnected) return Promise.resolve(false);
+  const owner = output.ownerDocument;
+  const accept = output.createEl('button', {
+    text: label, cls: destructive ? 'mod-warning' : 'mod-cta', attr: { type: 'button' },
+  });
+  return new Promise(resolve => {
+    const decline = () => finish(false);
+    const finish = (accepted: boolean) => {
+      accept.disabled = true;
+      accept.remove();
+      signal.removeEventListener('abort', decline);
+      resolve(accepted);
+    };
+    signal.addEventListener('abort', decline, { once: true });
+    accept.addEventListener('click', () => {
+      if (!accept.disabled) finish(!signal.aborted && output.isConnected && output.ownerDocument === owner);
+    }, { once: true });
+  });
+}
+
+interface ActionUI {
+  output: HTMLElement;
+  status: HTMLElement;
+  controller: AbortController;
+}
 
 export class VaultEmbeddingsSettingTab extends PluginSettingTab {
   plugin: VaultEmbeddingsPlugin;
@@ -38,15 +66,34 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     // A nested modal used to prevent clicks on the underlying action buttons.
     const controls: ButtonComponent[] = [];
     let busy = false;
-    const action = (button: ButtonComponent, run: () => Promise<void>) => {
+    const action = (button: ButtonComponent, run: (ui: ActionUI) => Promise<string>) => {
+      const output = containerEl.createDiv({ cls: 'vault-embeddings-progress' });
       controls.push(button);
       button.onClick(async () => {
-        if (busy || !current()) return;
+        if (busy || !current() || !output.isConnected) return;
         busy = true;
         controls.forEach(control => control.setDisabled(true));
+        output.empty();
+        const status = output.createEl('span', { attr: { role: 'status' } });
+        const controller = new AbortController();
+        this.batch = controller;
+        // A Settings popout can close independently of the main workspace.
+        const owner = output.ownerDocument.defaultView;
+        const leave = () => {
+          if (current()) this.viewGeneration++;
+          controller.abort();
+        };
+        owner?.addEventListener('pagehide', leave, { once: true });
         try {
-          await run();
+          const message = await run({output, status, controller});
+          if (current() && output.isConnected) status.textContent = message;
+        } catch (error) {
+          if (!current() || !output.isConnected) return;
+          const message = error instanceof Error ? error.message : 'Unknown error';
+          status.textContent = message === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${message}`;
         } finally {
+          owner?.removeEventListener('pagehide', leave);
+          if (this.batch === controller) this.batch = undefined;
           busy = false;
           if (current()) controls.forEach(control => control.setDisabled(false));
         }
@@ -107,27 +154,10 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         text.inputEl.style.width = '300px';
       })
       .addButton((button) => {
-        action(button.setButtonText('Test'), async () => {
-          if (!getActiveApiKey(this.plugin.settings)) {
-            new Notice('Please enter an API key first');
-            return;
-          }
-
-          button.setButtonText('Testing...');
-
-          try {
-            const isValid = await this.plugin.testApiKey();
-            if (!current()) return;
-            if (isValid) {
-              new Notice('API key is valid!');
-            } else {
-              new Notice('API key is invalid');
-            }
-          } catch (error) {
-            if (current()) new Notice('Test failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
-          } finally {
-            if (current()) button.setButtonText('Test');
-          }
+        action(button.setButtonText('Test'), async ({status}) => {
+          if (!getActiveApiKey(this.plugin.settings)) return 'Please enter an API key first';
+          status.textContent = 'Testing…';
+          return await this.plugin.testApiKey() ? 'API key is valid!' : 'API key is invalid';
         });
       });
 
@@ -195,15 +225,18 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         text.setPlaceholder('06_Meta, Templates').setValue(this.plugin.settings.excludedFolders.join(', '));
         // A partial path can temporarily include or exclude an entire subtree.
         text.inputEl.addEventListener('change', async () => {
+          exclusionError.textContent = '';
           this.plugin.settings.excludedFolders = text.inputEl.value
             .split(',').map(folder => folder.trim()).filter(Boolean);
           try {
             await this.plugin.saveSettings();
           } catch {
-            new Notice('Could not save exclusions. Check storage and save settings again.');
+            if (current()) exclusionError.textContent = 'Could not save exclusions. Check storage and save again.';
           }
         });
       });
+
+    const exclusionError = containerEl.createDiv({ cls: 'mod-warning' });
 
     // Auto Embedding Section
     containerEl.createEl('h3', { text: 'Auto Embedding' });
@@ -238,7 +271,10 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('Verify stored vectors')
       .setDesc('Compare current notes, vectors and index locally. Estimate requests for Embed All without sending data.')
-      .addButton(button => action(button.setButtonText('Verify'), () => this.plugin.showVerification()));
+      .addButton(button => action(button.setButtonText('Verify'), async ({status, controller}) => {
+        status.textContent = 'Verifying local vectors…';
+        return this.plugin.verificationSummary(controller.signal);
+      }));
 
     const batchAction = (stale: boolean) => {
       const setting = new Setting(containerEl)
@@ -246,11 +282,10 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         .setDesc(stale
           ? 'Repair missing and modified notes. With an included folder, also repair incompatible vectors.'
           : 'Preview the active scope and repair missing, modified or incompatible embeddings.');
-      const output = containerEl.createDiv({ cls: 'vault-embeddings-progress' });
       setting.addButton(button => {
         button.setButtonText(stale ? 'Update Stale' : 'Embed All');
         if (!stale) button.setCta();
-        action(button, () => this.runBatch(stale, output, view));
+        action(button, ui => this.runBatch(stale, ui));
       });
     };
     batchAction(false);
@@ -259,14 +294,17 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('Clear All Embeddings')
       .setDesc('Delete indexed embeddings in the active scope only. Excluded vectors are retained.')
-      .addButton(button => action(button.setButtonText('Clear All').setWarning(), async () => {
-        if (!confirm('Delete all indexed embeddings in the active scope?')) return;
-        try {
-          await this.plugin.clearAllEmbeddings();
-          new Notice('Scoped embeddings cleared');
-        } catch (error) {
-          new Notice('Clear failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
-        }
+      .addButton(button => action(button.setButtonText('Clear All').setWarning(), async ui => {
+        const {output, status, controller} = ui;
+        const cleared = await this.plugin.clearFromSettings(controller.signal, async (summary, stop) => {
+          status.textContent = summary;
+          const cancel = this.cancelButton(ui);
+          const accepted = await ask(output, stop, 'Delete scoped embeddings', true);
+          cancel.remove();
+          if (accepted && !stop.aborted) status.textContent = 'Clearing scoped embeddings…';
+          return accepted;
+        });
+        return cleared ? 'Scoped embeddings cleared' : 'Deletion cancelled.';
       }));
 
     // Statistics Section
@@ -276,26 +314,23 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     this.displayStats(statsEl);
   }
 
-  private async runBatch(stale: boolean, output: HTMLElement, view: number): Promise<void> {
-    if (!this.plugin.isConfigured()) {
-      new Notice('Please configure API key first');
-      return;
-    }
-
-    const controller = new AbortController();
-    this.batch = controller;
-    output.empty();
-    const status = output.createEl('span', {
-      text: 'Checking scope and estimating requests…',
-      attr: { role: 'status' },
-    });
-    const bar = output.createEl('progress', { attr: { 'aria-label': 'Embedding progress' } });
+  private cancelButton({output, controller, status}: ActionUI) {
     const cancel = output.createEl('button', { text: 'Cancel', attr: { type: 'button' } });
     cancel.addEventListener('click', () => {
       controller.abort();
       cancel.disabled = true;
-      status.textContent = 'Stopping after the current note…';
-    });
+      status.textContent = 'Stopping…';
+    }, { once: true });
+    return cancel;
+  }
+
+  private async runBatch(stale: boolean, ui: ActionUI): Promise<string> {
+    if (!this.plugin.isConfigured()) return 'Please configure API key first';
+    const {output, controller, status} = ui;
+    status.textContent = 'Checking scope and estimating requests…';
+    const bar = output.createEl('progress', { attr: { 'aria-label': 'Embedding progress' } });
+    const cancel = this.cancelButton(ui);
+    let localSummary = '';
 
     let lastPaint = -Infinity;
     const progress: ProgressCallback = ({ completed, failed, skipped, total }) => {
@@ -309,23 +344,28 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     };
 
     try {
-      const result = stale
-        ? await this.plugin.embedStaleNotes(progress, controller.signal, true)
-        : await this.plugin.embedAllNotes(progress, controller.signal, true);
-      if (view !== this.viewGeneration) return;
-      const updated = 'updated' in result ? result.updated : result.success;
+      const result = await this.plugin.runSettingsBatch(stale, progress, controller.signal,
+        async (summary, requests, stop) => {
+          if (!requests) {
+            localSummary = summary + '\n';
+            return true;
+          }
+          bar.hidden = true;
+          const {provider, model, excludedFolders} = this.plugin.settings;
+          status.textContent = [
+            summary,
+            `Excluded: ${excludedFolders.join(', ') || 'None'}`,
+            `${provider} · ${model} — these API requests may incur charges.`,
+          ].join('\n');
+          const accepted = await ask(output, stop, `Send ${requests} request${requests === 1 ? '' : 's'}`);
+          if (accepted && !stop.aborted) bar.hidden = false;
+          return accepted;
+        });
       const outcome = result.failed ? 'Finished with errors.' : 'Complete!';
-      status.textContent = `${outcome} ${updated} embedded, ${result.skipped} skipped, ${result.failed} failed`;
-    } catch (error) {
-      if (view !== this.viewGeneration) return;
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      status.textContent = message === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${message}`;
+      return localSummary + `${outcome} ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`;
     } finally {
-      if (this.batch === controller) this.batch = undefined;
-      if (view === this.viewGeneration) {
-        bar.remove();
-        cancel.remove();
-      }
+      bar.remove();
+      cancel.remove();
     }
   }
 

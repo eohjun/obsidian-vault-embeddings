@@ -2,9 +2,9 @@
  * Settings Tab
  */
 
-import { App, PluginSettingTab, Setting, Notice, TFolder } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, TFolder, type ButtonComponent } from 'obsidian';
 import type VaultEmbeddingsPlugin from '../main';
-import { ProgressModal } from '../ui/progress-modal';
+import type { ProgressCallback } from '../core/application';
 import {
   PROVIDER_CONFIGS,
   getActiveApiKey,
@@ -14,20 +14,49 @@ import {
 
 export class VaultEmbeddingsSettingTab extends PluginSettingTab {
   plugin: VaultEmbeddingsPlugin;
+  private viewGeneration = 0;
+  private batch?: AbortController;
 
   constructor(app: App, plugin: VaultEmbeddingsPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
+  hide(): void {
+    this.viewGeneration++;
+    this.batch?.abort();
+    super.hide();
+  }
+
   display(): void {
+    this.batch?.abort();
+    const view = ++this.viewGeneration;
+    const current = () => this.viewGeneration === view;
     const { containerEl } = this;
     containerEl.empty();
+
+    // A nested modal used to prevent clicks on the underlying action buttons.
+    const controls: ButtonComponent[] = [];
+    let busy = false;
+    const action = (button: ButtonComponent, run: () => Promise<void>) => {
+      controls.push(button);
+      button.onClick(async () => {
+        if (busy || !current()) return;
+        busy = true;
+        controls.forEach(control => control.setDisabled(true));
+        try {
+          await run();
+        } finally {
+          busy = false;
+          if (current()) controls.forEach(control => control.setDisabled(false));
+        }
+      });
+    };
 
     containerEl.createEl('h2', { text: 'Vault Embeddings Settings' });
 
     // Dimension mismatch warning (async — inserted at top if needed)
-    this.displayMismatchWarning(containerEl);
+    this.displayMismatchWarning(containerEl, view);
 
     // API Settings Section
     containerEl.createEl('h3', { text: 'API Settings' });
@@ -46,7 +75,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
           this.plugin.settings.provider = provider;
           this.plugin.settings.model = getDefaultModel(provider);
           await this.plugin.saveSettings();
-          this.display(); // re-render for conditional fields
+          if (current()) this.display(); // re-render for conditional fields
         });
       });
 
@@ -78,27 +107,26 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         text.inputEl.style.width = '300px';
       })
       .addButton((button) => {
-        button.setButtonText('Test').onClick(async () => {
+        action(button.setButtonText('Test'), async () => {
           if (!getActiveApiKey(this.plugin.settings)) {
             new Notice('Please enter an API key first');
             return;
           }
 
-          button.setDisabled(true);
           button.setButtonText('Testing...');
 
           try {
             const isValid = await this.plugin.testApiKey();
+            if (!current()) return;
             if (isValid) {
               new Notice('API key is valid!');
             } else {
               new Notice('API key is invalid');
             }
           } catch (error) {
-            new Notice('Test failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
+            if (current()) new Notice('Test failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
           } finally {
-            button.setDisabled(false);
-            button.setButtonText('Test');
+            if (current()) button.setButtonText('Test');
           }
         });
       });
@@ -115,7 +143,7 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         dropdown.onChange(async (value) => {
           this.plugin.settings.model = value;
           await this.plugin.saveSettings();
-          this.display(); // re-render to update mismatch warning
+          if (current()) this.display(); // re-render to update mismatch warning
         });
       });
 
@@ -210,106 +238,36 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('Verify stored vectors')
       .setDesc('Compare current notes, vectors and index locally. Estimate requests for Embed All without sending data.')
-      .addButton(button => button.setButtonText('Verify').onClick(() => this.plugin.showVerification()));
+      .addButton(button => action(button.setButtonText('Verify'), () => this.plugin.showVerification()));
 
-    new Setting(containerEl)
-      .setName('Embed All Notes')
-      .setDesc('Preview the active scope and repair missing, modified or incompatible embeddings.')
-      .addButton((button) => {
-        button
-          .setButtonText('Embed All')
-          .setCta()
-          .onClick(async () => {
-            if (!this.plugin.isConfigured()) {
-              new Notice('Please configure API key first');
-              return;
-            }
-
-            const modal = new ProgressModal(this.app, 'Embedding All Notes');
-            modal.open();
-
-            try {
-              const result = await this.plugin.embedAllNotes((progress) => {
-                const attempted = progress.completed + progress.failed;
-                const success = progress.completed - progress.skipped;
-                const pct = progress.total > 0
-                  ? Math.round((attempted / progress.total) * 100)
-                  : 0;
-                modal.updateProgress({
-                  current: attempted,
-                  total: progress.total,
-                  message: `Processing: ${success} / ${attempted} (${progress.skipped} skipped, ${progress.failed} failed)`,
-                  percentage: pct,
-                });
-              }, modal.signal, true);
-
-              modal.setComplete(
-                `Complete! ${result.success} embedded, ${result.skipped} skipped, ${result.failed} failed`
-              );
-            } catch (error) {
-              const msg = error instanceof Error ? error.message : 'Unknown error';
-              modal.setError(msg === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${msg}`);
-            }
-          });
+    const batchAction = (stale: boolean) => {
+      const setting = new Setting(containerEl)
+        .setName(stale ? 'Update Stale Embeddings' : 'Embed All Notes')
+        .setDesc(stale
+          ? 'Repair missing and modified notes. With an included folder, also repair incompatible vectors.'
+          : 'Preview the active scope and repair missing, modified or incompatible embeddings.');
+      const output = containerEl.createDiv({ cls: 'vault-embeddings-progress' });
+      setting.addButton(button => {
+        button.setButtonText(stale ? 'Update Stale' : 'Embed All');
+        if (!stale) button.setCta();
+        action(button, () => this.runBatch(stale, output, view));
       });
-
-    new Setting(containerEl)
-      .setName('Update Stale Embeddings')
-      .setDesc('Repair missing and modified notes. With an included folder, also repair incompatible vectors.')
-      .addButton((button) => {
-        button.setButtonText('Update Stale').onClick(async () => {
-          if (!this.plugin.isConfigured()) {
-            new Notice('Please configure API key first');
-            return;
-          }
-
-          const modal = new ProgressModal(this.app, 'Updating Stale Embeddings');
-          modal.open();
-
-          try {
-            const result = await this.plugin.embedStaleNotes((progress) => {
-              const attempted = progress.completed + progress.failed;
-              const updated = progress.completed - progress.skipped;
-              const pct = progress.total > 0
-                ? Math.round((attempted / progress.total) * 100)
-                : 0;
-              modal.updateProgress({
-                current: attempted,
-                total: progress.total,
-                message: `Checking: ${updated} updated / ${attempted} checked (${progress.skipped} unchanged)`,
-                percentage: pct,
-              });
-            }, modal.signal, true);
-
-            modal.setComplete(
-              `Complete! ${result.updated} updated, ${result.skipped} skipped, ${result.failed} failed`
-            );
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : 'Unknown error';
-            modal.setError(msg === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${msg}`);
-          }
-        });
-      });
+    };
+    batchAction(false);
+    batchAction(true);
 
     new Setting(containerEl)
       .setName('Clear All Embeddings')
       .setDesc('Delete indexed embeddings in the active scope only. Excluded vectors are retained.')
-      .addButton((button) => {
-        button
-          .setButtonText('Clear All')
-          .setWarning()
-          .onClick(async () => {
-            const confirmed = confirm('Delete all indexed embeddings in the active scope?');
-            if (!confirmed) return;
-
-            try {
-              await this.plugin.clearAllEmbeddings();
-              new Notice('Scoped embeddings cleared');
-            } catch (error) {
-              new Notice('Clear failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
-            }
-          });
-      });
+      .addButton(button => action(button.setButtonText('Clear All').setWarning(), async () => {
+        if (!confirm('Delete all indexed embeddings in the active scope?')) return;
+        try {
+          await this.plugin.clearAllEmbeddings();
+          new Notice('Scoped embeddings cleared');
+        } catch (error) {
+          new Notice('Clear failed: ' + (error instanceof Error ? error.message : 'Unknown error'));
+        }
+      }));
 
     // Statistics Section
     containerEl.createEl('h3', { text: 'Statistics' });
@@ -318,13 +276,66 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
     this.displayStats(statsEl);
   }
 
+  private async runBatch(stale: boolean, output: HTMLElement, view: number): Promise<void> {
+    if (!this.plugin.isConfigured()) {
+      new Notice('Please configure API key first');
+      return;
+    }
+
+    const controller = new AbortController();
+    this.batch = controller;
+    output.empty();
+    const status = output.createEl('span', {
+      text: 'Checking scope and estimating requests…',
+      attr: { role: 'status' },
+    });
+    const bar = output.createEl('progress', { attr: { 'aria-label': 'Embedding progress' } });
+    const cancel = output.createEl('button', { text: 'Cancel', attr: { type: 'button' } });
+    cancel.addEventListener('click', () => {
+      controller.abort();
+      cancel.disabled = true;
+      status.textContent = 'Stopping after the current note…';
+    });
+
+    let lastPaint = -Infinity;
+    const progress: ProgressCallback = ({ completed, failed, skipped, total }) => {
+      const now = performance.now();
+      const attempted = completed + failed;
+      if (controller.signal.aborted || (attempted < total && now - lastPaint < 80)) return;
+      lastPaint = now;
+      bar.max = Math.max(1, total);
+      bar.value = attempted;
+      status.textContent = `${attempted} / ${total} checked · ${completed - skipped} embedded, ${skipped} skipped, ${failed} failed`;
+    };
+
+    try {
+      const result = stale
+        ? await this.plugin.embedStaleNotes(progress, controller.signal, true)
+        : await this.plugin.embedAllNotes(progress, controller.signal, true);
+      if (view !== this.viewGeneration) return;
+      const updated = 'updated' in result ? result.updated : result.success;
+      const outcome = result.failed ? 'Finished with errors.' : 'Complete!';
+      status.textContent = `${outcome} ${updated} embedded, ${result.skipped} skipped, ${result.failed} failed`;
+    } catch (error) {
+      if (view !== this.viewGeneration) return;
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      status.textContent = message === 'Embedding cancelled' ? 'Cancelled. Run again to resume.' : `Failed: ${message}`;
+    } finally {
+      if (this.batch === controller) this.batch = undefined;
+      if (view === this.viewGeneration) {
+        bar.remove();
+        cancel.remove();
+      }
+    }
+  }
+
   /**
    * 차원 불일치 경고 배너 (비동기)
    */
-  private async displayMismatchWarning(container: HTMLElement): Promise<void> {
+  private async displayMismatchWarning(container: HTMLElement, view: number): Promise<void> {
     try {
       const result = await this.plugin.hasProviderMismatch();
-      if (result.mismatch) {
+      if (view === this.viewGeneration && result.mismatch) {
         const warningEl = container.createDiv({ cls: 'vault-embeddings-mismatch-warning' });
         warningEl.style.padding = '12px';
         warningEl.style.marginBottom = '12px';

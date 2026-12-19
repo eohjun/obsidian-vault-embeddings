@@ -79,22 +79,23 @@ test('a corrupt index never becomes an empty successful update', async () => {
   assert.equal(v.data.get(index), '{');
 });
 
-test('modal cancellation and Escape stop the batch, with no work after unload', async () => {
-  for (const action of ['button', 'escape', 'unload']) {
+test('inline cancellation and leaving settings stop the batch, with no work after unload', async () => {
+  for (const action of ['button', 'hide', 'unload']) {
     const v = fixture(12, 0, true);
     const plugin = await v.load();
     plugin.tab.display();
     let unloading;
     v.hooks.request = () => {
       if (action === 'button') v.hooks.button.click();
-      if (action === 'escape') v.hooks.modal.close();
+      if (action === 'hide') plugin.tab.hide();
       if (action === 'unload') unloading = plugin.onunload();
     };
     await v.buttons[action === 'button' ? 'Embed All' : 'Update Stale']();
     await unloading;
     assert.equal(v.stats.requests, 1);
     assert.equal(JSON.parse(v.data.get(index)).totalNotes, 1);
-    assert.match(v.hooks.modal.progressStatusEl.textContent, /Cancelled/);
+    if (action !== 'hide') assert.match(v.hooks.status.textContent, /Cancelled/);
+    assert.equal(v.hooks.modalOpens, 0);
   }
 });
 

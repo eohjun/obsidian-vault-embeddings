@@ -87,9 +87,11 @@ embeds source notes. **Clear All** deletes only indexed vectors in scope.
 | **Cancel current embedding batch** | Finish the current request and stop before starting another |
 | **Show embedding statistics** | Display embedding coverage stats |
 
-In Settings, use **Cancel** or close the progress dialog to stop. A request
-already sent may still complete. Run the same action again to resume. A batch
-checks each stored vector against its note and can recover saved vectors that
+In Settings, progress and results appear below the selected action. Use
+**Cancel** to stop and stay in the tab. Leaving the tab or closing Settings
+also cancels a batch started there. A request already sent may still complete.
+Run the same action again to resume. A batch checks each stored vector
+against its note and can recover saved vectors that
 were missing from the last index checkpoint. With an included folder, **Update
 Stale** also repairs provider, model and dimension changes. In **All folders**
 mode it retains the previous behavior for unchanged content. Use **Embed All**

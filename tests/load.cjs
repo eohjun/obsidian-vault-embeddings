@@ -49,7 +49,7 @@ const seed = Number(existing);
     p99Gap: gaps[Math.floor(.99*gaps.length)], over50: gaps.filter(x => x > 50).length,
     peakHeapDeltaMiB: (peak-initial.heapUsed)/2**20, maxRSSMiB: process.resourceUsage().maxRSS/1024,
     ...v.stats, notices: v.notices, paints: v.hooks.paints});
-  if (mode === 'settings') assert.match(v.hooks.modal.progressStatusEl.textContent, /Complete!/);
+  if (mode === 'settings') assert.match((v.hooks.status ?? v.hooks.modal.progressStatusEl).textContent, /Complete!/);
   if (mode === 'all' || mode === 'stale') assert.match(v.notices.at(-1), /Complete!/);
   assert.equal(v.stats.requests, count - seed);
   assert.equal(v.stats.vectorWrites, count - seed);

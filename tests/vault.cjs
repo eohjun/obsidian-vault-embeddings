@@ -50,7 +50,7 @@ function fixture(count, seed, small = false) {
   const events = {};
   const stats = {lists: 0, reads: 0, bytes: 0, vectorReads: 0, indexReads: 0,
     vectorWrites: 0, indexWrites: 0, indexBytes: 0, requests: 0};
-  const hooks = {};
+  const hooks = {modalOpens: 0, focuses: 0};
   function put(path, text) {
     if (!files.has(path)) {
       const file = new TFile(path);
@@ -127,14 +127,18 @@ function fixture(count, seed, small = false) {
   const buttons = {};
   class Element {
     style = {};
-    empty() {}
+    scrollTop = 0;
+    empty() { this.scrollTop = 0; this.emptied = (this.emptied ?? 0) + 1; }
+    remove() { this.removed = true; }
     addClass() {}
-    focus() {}
+    focus() { hooks.focuses++; }
     createDiv() { return new Element(); }
     createEl(tag, opts) {
       const child = new Element();
       child.textContent = opts?.text;
       if (tag === 'button') hooks.button = child;
+      if (tag === 'progress') hooks.progress = child;
+      if (opts?.attr?.role === 'status') hooks.status = child;
       return child;
     }
     setCssStyles() { hooks.paints = (hooks.paints || 0) + 1; }
@@ -170,6 +174,7 @@ function fixture(count, seed, small = false) {
     addSlider() { return this; }
     addButton(fn) { fn(this); return this; }
     setButtonText(text) { this.text = text; return this; }
+    setDisabled(value) { this.disabled = value; return this; }
     setCta() { return this; }
     setWarning() { return this; }
     onClick(fn) { buttons[this.text] = fn; return this; }
@@ -178,10 +183,10 @@ function fixture(count, seed, small = false) {
     TFile, TFolder, Plugin, Setting,
     Modal: class {
       contentEl = new Element();
-      open() { hooks.modal = this; this.onOpen(); }
+      open() { hooks.modalOpens++; hooks.modal = this; this.onOpen(); }
       close() { this.onClose(); }
     },
-    PluginSettingTab: class { constructor(app) { this.app = app; } containerEl = new Element(); },
+    PluginSettingTab: class { constructor(app) { this.app = app; } hide() {} containerEl = new Element(); },
     Notice: class { constructor(text) { notices.push(text); } },
     normalizePath: path => path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''),
     debounce: fn => { hooks.debounced = fn; return () => {}; },

@@ -77,10 +77,13 @@ checks each stored vector against its note and can recover saved vectors that
 were missing from the last index checkpoint. **Update Stale** checks content
 changes. **Embed All** also checks for a provider or model change.
 
-A note is sent in a single request. Oversized input can exceed the model's
-token limit. A rejected input counts as a failure and leaves the previous
-vector intact. Network, authentication, rate-limit and server errors stop
-the batch after saving progress. There are no automatic request retries.
+Each note uses one request. Google keeps its 0.3.2 request defaults. It may
+embed only part of a long note or reject it. A successful response does not
+guarantee full coverage. The plugin never splits the input into extra requests.
+Explicit length refusals and HTTP 413 count as failures and leave previous
+vectors intact. Network, authentication, rate-limit and server errors stop
+the batch after saving progress. Two consecutive unclassified HTTP 400 or 422
+responses also stop it. There are no automatic request retries.
 
 ## Consumer Plugins
 

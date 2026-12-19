@@ -97,6 +97,7 @@ export class EmbeddingService {
     const currentDimensions = this.embeddingProvider.getDimensions();
     const confirmed = new Set<string>();
     let pending = 0;
+    let consecutiveUnknown = 0;
     const inputErrors = new Set<number>();
     let lastYield = performance.now();
     try {
@@ -115,6 +116,7 @@ export class EmbeddingService {
           if (signal.aborted) break;
           if (!note) throw new Error('Cannot read note');
           const result = await this.embedNoteUseCase.execute(note.noteId, note, staleOnly, signal);
+          if (result.wasUpdated) consecutiveUnknown = 0;
           const embedding = result.embedding;
           if (await this.embeddingRepository.stageIndexEntry(embedding)) pending++;
           if (embedding.model === currentModel && embedding.dimensions === currentDimensions) {
@@ -125,7 +127,9 @@ export class EmbeddingService {
         } catch (error) {
           if (signal.aborted) break;
           if (error instanceof EmbeddingRequestError) {
-            if (!error.inputSpecific) throw error;
+            if (error.kind === 'service') throw error;
+            consecutiveUnknown = error.kind === 'unknown' ? consecutiveUnknown + 1 : 0;
+            if (consecutiveUnknown >= 2) throw error;
             if (error.status) inputErrors.add(error.status);
           }
           progress.failed++;

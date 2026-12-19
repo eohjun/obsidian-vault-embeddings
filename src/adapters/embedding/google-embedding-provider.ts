@@ -46,7 +46,6 @@ export class GoogleEmbeddingProvider implements IEmbeddingProvider {
       `${GOOGLE_API_BASE}/${this.model}:embedContent`,
       {
         content: { parts: [{ text: cleaned }] },
-        embedContentConfig: { autoTruncate: false },
       }
     );
 
@@ -70,7 +69,6 @@ export class GoogleEmbeddingProvider implements IEmbeddingProvider {
       const requests = cleanedBatch.map((text) => ({
         model: `models/${this.model}`,
         content: { parts: [{ text }] },
-        embedContentConfig: { autoTruncate: false },
       }));
 
       const response = await this.callGoogle<GoogleBatchEmbedResponse>(

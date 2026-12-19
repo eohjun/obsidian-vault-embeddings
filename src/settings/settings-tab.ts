@@ -119,6 +119,12 @@ export class VaultEmbeddingsSettingTab extends PluginSettingTab {
         });
       });
 
+    if (this.plugin.settings.provider === 'google') {
+      containerEl.createEl('p', {
+        text: 'Google receives one request per note. Long notes may be partially embedded or rejected. The plugin does not split them into extra requests.',
+      });
+    }
+
     // Storage Settings Section
     containerEl.createEl('h3', { text: 'Storage Settings' });
 
